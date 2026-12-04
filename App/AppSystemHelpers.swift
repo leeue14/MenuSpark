@@ -272,6 +272,42 @@ extension AppDelegate {
         \(clipped.isEmpty ? "Visit GitHub Releases to view release notes and download the latest Universal build." : clipped)
         """)
         let canSelfUpdate = info.zipURL != nil
+        let isBrew = UpdateChecker.isManagedByHomebrew()
+
+        if isBrew {
+            alert.informativeText += L(
+                "\n\n提示：检测到你通过 Homebrew 安装了闪点，推荐用 brew upgrade --cask leeue14/tap/sparkdot 升级，以保持 Homebrew 版本记录同步。",
+                "\n\nNote: SparkDot appears to be installed via Homebrew. Upgrading with `brew upgrade --cask leeue14/tap/sparkdot` keeps Homebrew's version metadata in sync."
+            )
+            alert.addButton(withTitle: L("复制 brew 升级命令", "Copy brew upgrade"))
+            if canSelfUpdate {
+                alert.addButton(withTitle: L("直接应用内更新", "Update In-App"))
+            } else {
+                alert.addButton(withTitle: L("查看更新说明", "Release Notes"))
+            }
+            alert.addButton(withTitle: L("稍后再说", "Later"))
+
+            let resp = alert.runModal()
+            if resp == .alertFirstButtonReturn {
+                let cmd = "brew upgrade --cask leeue14/tap/sparkdot"
+                writeClipboard(cmd)
+                ToastHUD.shared.show(
+                    message: L("已复制升级命令", "Upgrade Command Copied"),
+                    subtitle: cmd,
+                    symbol: "terminal.fill",
+                    tint: .systemGreen,
+                    duration: 2.2
+                )
+            } else if resp == .alertSecondButtonReturn {
+                if canSelfUpdate {
+                    startInAppSelfUpdate(info)
+                } else {
+                    NSWorkspace.shared.open(info.pageURL)
+                }
+            }
+            return
+        }
+
         alert.addButton(withTitle: canSelfUpdate
             ? L("立即更新并重启", "Update & Relaunch")
             : (info.dmgURL != nil ? L("直接下载 .dmg", "Download .dmg") : L("前往下载页", "Open Download Page")))
@@ -281,34 +317,38 @@ extension AppDelegate {
         let resp = alert.runModal()
         if resp == .alertFirstButtonReturn {
             if canSelfUpdate {
-                UpdateChecker.downloadAndInstallUpdate(
-                    info,
-                    onProgress: { status in
-                        ToastHUD.shared.show(
-                            message: status,
-                            symbol: "arrow.down.circle.fill",
-                            tint: .systemBlue,
-                            duration: 2.4
-                        )
-                    },
-                    completion: { [weak self] result in
-                        switch result {
-                        case .success:
-                            NSApp.terminate(nil)
-                        case .failure(let err):
-                            self?.showErrorAlert(
-                                title: L("自动更新失败", "Auto-Update Failed"),
-                                detail: err.localizedDescription + L("\n\n你也可以打开 GitHub 发布页手动更新，或运行 brew upgrade --cask leeue14/tap/sparkdot。", "\n\nYou can also update from GitHub Releases or run: brew upgrade --cask leeue14/tap/sparkdot")
-                            )
-                        }
-                    }
-                )
+                startInAppSelfUpdate(info)
             } else {
                 NSWorkspace.shared.open(info.dmgURL ?? info.pageURL)
             }
         } else if resp == .alertSecondButtonReturn {
             NSWorkspace.shared.open(info.pageURL)
         }
+    }
+
+    private func startInAppSelfUpdate(_ info: ReleaseUpdateInfo) {
+        UpdateChecker.downloadAndInstallUpdate(
+            info,
+            onProgress: { status in
+                ToastHUD.shared.show(
+                    message: status,
+                    symbol: "arrow.down.circle.fill",
+                    tint: .systemBlue,
+                    duration: 2.4
+                )
+            },
+            completion: { [weak self] result in
+                switch result {
+                case .success:
+                    NSApp.terminate(nil)
+                case .failure(let err):
+                    self?.showErrorAlert(
+                        title: L("自动更新失败", "Auto-Update Failed"),
+                        detail: err.localizedDescription + L("\n\n你也可以打开 GitHub 发布页手动更新，或运行 brew upgrade --cask leeue14/tap/sparkdot。", "\n\nYou can also update from GitHub Releases or run: brew upgrade --cask leeue14/tap/sparkdot")
+                    )
+                }
+            }
+        )
     }
 
     // MARK: - PreferencesWindowDelegate

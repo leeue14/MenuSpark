@@ -454,9 +454,10 @@ final class FinderSync: FIFinderSync {
         }
 
         guard !menu.items.isEmpty else { return nil }
-        // 在闪点区块上下各加一条分隔线，选中文件与空白处右键均清晰区分系统菜单
-        menu.insertItem(.separator(), at: 0)
-        menu.addItem(.separator())
+        // 空白处右键系统上方已有分隔线，不再叠多余空行；仅选中文件右键时在顶部加分隔避免紧贴系统「隔空传送」
+        if menuKind == .contextualMenuForItems {
+            menu.insertItem(.separator(), at: 0)
+        }
         return menu
     }
 

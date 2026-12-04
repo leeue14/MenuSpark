@@ -500,6 +500,27 @@ struct TestRunner {
         let encoded = FastTranslator.formURLEncoded("a+b&c=d\ne")
         expect(!encoded.contains("+") && !encoded.contains("&") && !encoded.contains("\n"), "formURLEncoded escapes +, &, and newline")
 
+        // 22. 自动更新签名证书锚点解析与 Homebrew Cask 识别测试
+        let drSelfSigned = #"designated => identifier "io.github.leeue14.SparkDot" and certificate root = H"e6461ec922d9cc7082450f88a3698ed366dbd2d4""#
+        expect(
+            UpdateChecker.extractCertificateAnchor(from: drSelfSigned) == "e6461ec922d9cc7082450f88a3698ed366dbd2d4",
+            "extracts self-signed certificate root hash"
+        )
+        let drAppleDev = #"designated => identifier "io.github.leeue14.SparkDot" and certificate leaf[subject.OU] = "AB12CD34EF""#
+        expect(
+            UpdateChecker.extractCertificateAnchor(from: drAppleDev) == "ab12cd34ef",
+            "extracts Apple Developer subject.OU"
+        )
+        let drAdHoc = #"designated => cdhash H"11223344556677889900aabbccddeeff00112233""#
+        expect(UpdateChecker.extractCertificateAnchor(from: drAdHoc) == nil, "ad-hoc cdhash returns nil certificate anchor")
+
+        let fakeBrewDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sparkdot_brew_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fakeBrewDir) }
+        expect(!UpdateChecker.isManagedByHomebrew(caskroomDirs: [fakeBrewDir.path]), "missing caskroom returns false")
+        try! FileManager.default.createDirectory(at: fakeBrewDir, withIntermediateDirectories: true)
+        expect(UpdateChecker.isManagedByHomebrew(caskroomDirs: [fakeBrewDir.path]), "existing caskroom returns true")
+
         print("Unit tests finished: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

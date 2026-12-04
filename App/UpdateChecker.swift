@@ -18,7 +18,38 @@ enum UpdateChecker {
     static let releasesPageURL = URL(string: "https://github.com/leeue14/SparkDot/releases")!
 
     static var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.1"
+    }
+
+    /// 检测当前 SparkDot 是否由 Homebrew Cask 管理（避免应用内替换导致 Homebrew 记录版本号错位）
+    static func isManagedByHomebrew(
+        caskroomDirs: [String] = ["/opt/homebrew/Caskroom/sparkdot", "/usr/local/Caskroom/sparkdot"]
+    ) -> Bool {
+        let fm = FileManager.default
+        return caskroomDirs.contains { fm.fileExists(atPath: $0) }
+    }
+
+    /// 从 `codesign -dr -` 输出中提取签名证书固定锚点（自签名 certificate root 哈希或 Apple Developer Team OU）
+    static func extractCertificateAnchor(from designatedRequirement: String) -> String? {
+        let patterns = [
+            #"certificate root\s*=\s*H"([0-9a-fA-F]{40,64})""#,
+            #"certificate leaf\[subject\.OU\]\s*=\s*"?([A-Z0-9]{10})"?"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: designatedRequirement, range: NSRange(designatedRequirement.startIndex..., in: designatedRequirement)),
+               match.numberOfRanges > 1,
+               let r = Range(match.range(at: 1), in: designatedRequirement) {
+                return String(designatedRequirement[r]).lowercased()
+            }
+        }
+        return nil
+    }
+
+    /// 读取指定 .app 包的签名证书锚点（若为 ad-hoc 签名则返回 nil）
+    static func signingCertificateAnchor(for appURL: URL) -> String? {
+        let output = runSyncOutput("/usr/bin/codesign", ["-dr", "-", appURL.path])
+        return extractCertificateAnchor(from: output)
     }
 
     /// 语义化版本对比（支持带 v 前缀，如 "v1.10.0" > "1.2.0"）
@@ -216,6 +247,15 @@ enum UpdateChecker {
                 return
             }
 
+            // 同源证书锚点校验：若当前包使用固定代码签名证书，新包必须由同一张证书签名，防止安装包被调包
+            if let currentAnchor = signingCertificateAnchor(for: targetAppURL) {
+                let newAnchor = signingCertificateAnchor(for: newAppURL)
+                guard newAnchor == currentAnchor else {
+                    fail(L("新版本签名证书与当前应用不一致，已中止更新以保障安全", "New bundle signing certificate does not match current app; update aborted"), code: 7)
+                    return
+                }
+            }
+
             // 写出独立后台替换脚本：等待主进程退出 → 原子替换 .app（失败自动回滚）→ 清理隔离并注册扩展 → 重新启动
             DispatchQueue.main.async { onProgress(L("即将替换并重启 \(L10n.brandName)…", "Installing & restarting \(L10n.brandName)…")) }
             let pid = ProcessInfo.processInfo.processIdentifier
@@ -326,6 +366,25 @@ enum UpdateChecker {
             return p.terminationStatus
         } catch {
             return -1
+        }
+    }
+
+    private static func runSyncOutput(_ path: String, _ args: [String]) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return out + "\n" + err
+        } catch {
+            return ""
         }
     }
 }
