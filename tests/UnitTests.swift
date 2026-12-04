@@ -1,0 +1,506 @@
+import Foundation
+
+@main
+struct TestRunner {
+    static var passed = 0
+    static var failed = 0
+
+    static func expect(_ condition: @autoclosure () -> Bool, _ message: String, line: Int = #line) {
+        if condition() {
+            passed += 1
+        } else {
+            failed += 1
+            fputs("FAIL [line \(line)]: \(message)\n", stderr)
+        }
+    }
+
+    static func main() {
+        let fm = FileManager.default
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("sparkdot_unit_tests_\(UUID().uuidString)", isDirectory: true)
+        try! fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let existingFile = tempDir.appendingPathComponent("exists.txt")
+        try! "hello".write(to: existingFile, atomically: true, encoding: .utf8)
+
+        // 1. validateRelativeFileName 合法用例
+        switch FileCreationHelper.validateRelativeFileName("notes.md", in: tempDir) {
+        case .success(let url): expect(url.lastPathComponent == "notes.md", "notes.md ok")
+        case .failure(let e): expect(false, "notes.md unexpected error: \(e)")
+        }
+
+        switch FileCreationHelper.validateRelativeFileName("a..b.txt", in: tempDir) {
+        case .success(let url): expect(url.lastPathComponent == "a..b.txt", "a..b.txt allowed")
+        case .failure(let e): expect(false, "a..b.txt failed: \(e)")
+        }
+
+        switch FileCreationHelper.validateRelativeFileName(".env", in: tempDir) {
+        case .success(let url): expect(url.lastPathComponent == ".env", ".env allowed")
+        case .failure(let e): expect(false, ".env failed: \(e)")
+        }
+
+        switch FileCreationHelper.validateRelativeFileName("sub/中文 空格+1#2&.py", in: tempDir) {
+        case .success(let url): expect(url.path.hasSuffix("/sub/中文 空格+1#2&.py"), "nested special chars ok")
+        case .failure(let e): expect(false, "nested special chars failed: \(e)")
+        }
+
+        // 2. validateRelativeFileName 非法用例
+        let invalidCases: [(String, FileValidationError)] = [
+            ("", .empty),
+            ("   ", .empty),
+            ("/etc/passwd", .invalidPath("文件名不能以 / 开头或结尾")),
+            ("folder/", .invalidPath("文件名不能以 / 开头或结尾")),
+            ("a:b.txt", .invalidPath("文件名不能包含冒号 : 或空字符")),
+            ("a//b.txt", .invalidPath("路径中不能包含连续的 //")),
+            (".", .invalidPath("路径段不能为 . 或 ..")),
+            ("..", .invalidPath("路径段不能为 . 或 ..")),
+            ("../escape.txt", .invalidPath("路径段不能为 . 或 ..")),
+            ("a/../b.txt", .invalidPath("路径段不能为 . 或 ..")),
+            ("exists.txt", .alreadyExists),
+            ("exists.txt/child.txt", .parentIsFile)
+        ]
+
+        for (input, expectedErr) in invalidCases {
+            switch FileCreationHelper.validateRelativeFileName(input, in: tempDir) {
+            case .success(let u):
+                expect(false, "input '\(input)' should fail, got \(u.path)")
+            case .failure(let err):
+                expect(err == expectedErr, "input '\(input)' expected \(expectedErr), got \(err)")
+            }
+        }
+
+        // 3. uniqueURL 重名递增
+        let u1 = FileCreationHelper.uniqueURL(in: tempDir, baseName: "未命名", ext: "txt")
+        expect(u1.lastPathComponent == "未命名.txt", "first unique name")
+        try! Data().write(to: u1)
+        let u2 = FileCreationHelper.uniqueURL(in: tempDir, baseName: "未命名", ext: "txt")
+        expect(u2.lastPathComponent == "未命名 2.txt", "second unique name")
+        try! Data().write(to: u2)
+        let u3 = FileCreationHelper.uniqueURL(in: tempDir, baseName: "未命名", ext: "txt")
+        expect(u3.lastPathComponent == "未命名 3.txt", "third unique name")
+
+        // 4. createFile 自动建目录 & 可执行权限 & 防覆盖
+        let nestedScript = tempDir.appendingPathComponent("deep/dir/run.sh")
+        let scriptData = "#!/bin/bash\necho ok\n".data(using: .utf8)!
+        try! FileCreationHelper.createFile(at: nestedScript, content: scriptData, executable: true)
+        let attrs = try! fm.attributesOfItem(atPath: nestedScript.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        expect((perms & 0o777) == 0o755, "script should have 0755 perms")
+
+        var threwOnOverwrite = false
+        do {
+            try FileCreationHelper.createFile(at: nestedScript, content: Data(), executable: false)
+        } catch {
+            threwOnOverwrite = true
+        }
+        expect(threwOnOverwrite, "createFile must refuse overwriting")
+
+        // 5. URL Scheme 特殊字符往返编解码
+        let trickyPaths = [
+            "/Users/test/中文 目录/07-06-拍照识别",
+            "/Users/test/a+b&c=d#e%20f?g'h\"i.txt",
+            "/Users/test/line1\n/Users/test/line2"
+        ]
+        for text in trickyPaths {
+            guard let url = FileCreationHelper.makeActionURL(
+                action: "copy-path",
+                queryItems: [URLQueryItem(name: "text", value: text)]
+            ),
+            let parsed = URLComponents(url: url, resolvingAgainstBaseURL: false),
+            let decoded = parsed.queryItems?.first(where: { $0.name == "text" })?.value else {
+                expect(false, "URL roundtrip failed for \(text)")
+                continue
+            }
+            expect(decoded == text, "URL roundtrip mismatch")
+        }
+
+        // 6. AIContextPacker 打包、敏感密钥保护与目录树测试
+        let projectDir = tempDir.appendingPathComponent("demo_proj", isDirectory: true)
+        let srcDir = projectDir.appendingPathComponent("src", isDirectory: true)
+        let ignoredDir = projectDir.appendingPathComponent("node_modules/pkg", isDirectory: true)
+        try! fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: ignoredDir, withIntermediateDirectories: true)
+
+        try! "func hello() { print(\"hi\") }\n".write(to: srcDir.appendingPathComponent("main.swift"), atomically: true, encoding: .utf8)
+        try! "API_KEY=example_only\n".write(to: projectDir.appendingPathComponent(".env.example"), atomically: true, encoding: .utf8)
+        try! "SECRET_KEY=top_secret_123\n".write(to: projectDir.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        try! "PROD_SECRET=abc\n".write(to: projectDir.appendingPathComponent(".env.production"), atomically: true, encoding: .utf8)
+        try! "PRIVATE KEY".write(to: projectDir.appendingPathComponent("server.key"), atomically: true, encoding: .utf8)
+        try! "RSA KEY".write(to: projectDir.appendingPathComponent("id_rsa"), atomically: true, encoding: .utf8)
+        try! "console.log('ignored')\n".write(to: ignoredDir.appendingPathComponent("index.js"), atomically: true, encoding: .utf8)
+        try! Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]).write(to: srcDir.appendingPathComponent("raw.custom"))
+
+        let packed = AIContextPacker.pack(urls: [projectDir])
+        expect(packed.fileCount == 2, "pack should include main.swift + .env.example, got \(packed.fileCount)")
+        expect(packed.sensitiveSkippedCount == 4, "pack should protect 4 secret files, got \(packed.sensitiveSkippedCount)")
+        expect(!packed.markdown.contains("top_secret_123"), "must never leak .env secret")
+        expect(!packed.markdown.contains("PROD_SECRET"), "must never leak .env.production")
+        expect(!packed.markdown.contains("PRIVATE KEY"), "must never leak .key")
+        expect(packed.markdown.contains("example_only"), ".env.example should be included")
+        expect(packed.markdown.contains("```swift"), "pack tags swift code block")
+        expect(!packed.markdown.contains("node_modules"), "pack ignores node_modules")
+
+        let tree = AIContextPacker.buildTree(for: projectDir)
+        expect(tree.treeText.contains("demo_proj/"), "tree has root")
+        expect(tree.treeText.contains("main.swift"), "tree has main.swift")
+        expect(!tree.treeText.contains("node_modules"), "tree ignores node_modules")
+
+        let atRefs = AIContextPacker.formatAtReferences(for: [
+            URL(fileURLWithPath: "/tmp/a.swift"),
+            URL(fileURLWithPath: "/tmp/my dir/b.md")
+        ])
+        expect(atRefs == "@/tmp/a.swift\n@\"/tmp/my dir/b.md\"", "at references formatting")
+
+        // 7. ExternalToolManager Shell/AppleScript 安全转义、多终端探测与偏好优先级
+        expect(ExternalToolManager.shellEscape("/tmp/a'b c") == "'/tmp/a'\\''b c'", "shellEscape single quote")
+        expect(ExternalToolManager.appleScriptEscape("cd \"a\\b\"") == "cd \\\"a\\\\b\\\"", "appleScriptEscape")
+        let detected = ExternalToolManager.detectInstalledTools()
+        expect(detected.contains(where: { $0.id == "terminal" }), "must always detect macOS Terminal")
+        let mockTools = [
+            ExternalTool(id: "terminal", name: "终端", category: .terminal, kind: .app, targetPath: "/System/Applications/Utilities/Terminal.app", sfSymbol: "terminal"),
+            ExternalTool(id: "cmux", name: "cmux", category: .terminal, kind: .app, targetPath: "/Applications/cmux.app", sfSymbol: "terminal"),
+            ExternalTool(id: "iterm", name: "iTerm2", category: .terminal, kind: .app, targetPath: "/Applications/iTerm.app", sfSymbol: "terminal")
+        ]
+        let autoPicked = ExternalToolManager.resolvePreferredTerminal(from: mockTools, prefs: .empty)
+        expect(autoPicked?.id == "cmux", "auto-prefer third-party terminal cmux over Terminal")
+        let manualPicked = ExternalToolManager.resolvePreferredTerminal(
+            from: mockTools,
+            prefs: UserPreferences(preferredTerminalID: "iterm", customApps: [])
+        )
+        expect(manualPicked?.id == "iterm", "respect user preferred terminal override")
+
+        // 8. ClipboardFileSaver 智能后缀推断
+        expect(ClipboardFileSaver.inferFileType(for: "{\"ok\": true}").ext == "json", "infer JSON")
+        expect(ClipboardFileSaver.inferFileType(for: "# Title\n\nhello").ext == "md", "infer Markdown")
+        expect(ClipboardFileSaver.inferFileType(for: "plain text line").ext == "txt", "infer plain text")
+
+        // 9. WindowLayoutEngine 坐标换算、单窗分屏与多应用排布测试
+        let primaryMaxY: CGFloat = 1080
+        // 主屏 visibleFrame（顶部 25px 菜单栏 + 底部 55px Dock -> y=55, h=1000）
+        let axMain = WindowLayoutEngine.cocoaVisibleFrameToAXRect(
+            CGRect(x: 0, y: 55, width: 1920, height: 1000),
+            primaryScreenMaxY: primaryMaxY
+        )
+        expect(axMain == CGRect(x: 0, y: 25, width: 1920, height: 1000), "primary Cocoa->AX conversion")
+
+        // 外接副屏位于主屏右侧（x=1920, y=0, w=2560, h=1440）
+        let axExt = WindowLayoutEngine.cocoaVisibleFrameToAXRect(
+            CGRect(x: 1920, y: 0, width: 2560, height: 1415),
+            primaryScreenMaxY: primaryMaxY
+        )
+        expect(axExt == CGRect(x: 1920, y: -335, width: 2560, height: 1415), "secondary monitor Cocoa->AX conversion")
+
+        let leftF = WindowLayoutEngine.frame(for: .leftHalf, in: axMain, gap: 0)
+        let rightF = WindowLayoutEngine.frame(for: .rightHalf, in: axMain, gap: 0)
+        expect(leftF == CGRect(x: 0, y: 25, width: 960, height: 1000), "left half frame")
+        expect(rightF == CGRect(x: 960, y: 25, width: 960, height: 1000), "right half frame")
+
+        let topF = WindowLayoutEngine.frame(for: .topHalf, in: axMain, gap: 0)
+        let botF = WindowLayoutEngine.frame(for: .bottomHalf, in: axMain, gap: 0)
+        expect(topF == CGRect(x: 0, y: 25, width: 1920, height: 500), "top half frame")
+        expect(botF == CGRect(x: 0, y: 525, width: 1920, height: 500), "bottom half frame")
+
+        let twoLR = WindowLayoutEngine.multiWindowFrames(for: .arrangeTwoLeftRight, count: 2, in: axMain, gap: 0)
+        expect(twoLR.count == 2 && twoLR[0] == leftF && twoLR[1] == rightF, "two apps left/right")
+
+        let twoTB = WindowLayoutEngine.multiWindowFrames(for: .arrangeTwoTopBottom, count: 2, in: axMain, gap: 0)
+        expect(twoTB.count == 2 && twoTB[0] == topF && twoTB[1] == botF, "two apps top/bottom")
+
+        let tile3 = WindowLayoutEngine.multiWindowFrames(for: .arrangeAutoTile, count: 3, in: axMain, gap: 0)
+        expect(tile3.count == 3 && tile3[0] == leftF && tile3[1].minX == 960 && tile3[2].minY == 525, "3-window auto tile")
+
+        let tile4 = WindowLayoutEngine.multiWindowFrames(for: .arrangeAutoTile, count: 4, in: axMain, gap: 0)
+        expect(tile4.count == 4 && tile4[3] == CGRect(x: 960, y: 525, width: 960, height: 500), "4-window grid tile")
+
+        // 单窗口时不暴力最大化
+        let oneLR = WindowLayoutEngine.multiWindowFrames(for: .arrangeTwoLeftRight, count: 1, in: axMain, gap: 0)
+        expect(oneLR == [leftF], "1 window left/right should place on left half")
+        let oneTB = WindowLayoutEngine.multiWindowFrames(for: .arrangeTwoTopBottom, count: 1, in: axMain, gap: 0)
+        expect(oneTB == [topF], "1 window top/bottom should place on top half")
+        let oneAuto = WindowLayoutEngine.multiWindowFrames(for: .arrangeAutoTile, count: 1, in: axMain, gap: 0)
+        expect(oneAuto == [WindowLayoutEngine.frame(for: .center, in: axMain, gap: 0)], "1 window auto tile should center instead of maximize")
+
+        // 模拟右半屏窗口被最小宽度撑大到 1100px（960+1100 > 1920）时自动左拉防越界
+        let clamped = WindowLayoutEngine.clampedOrigin(
+            desiredOrigin: CGPoint(x: 960, y: 25),
+            actualSize: CGSize(width: 1100, height: 1000),
+            in: axMain,
+            gap: 0
+        )
+        expect(clamped == CGPoint(x: 820, y: 25), "right overflow window must clamp inside screen")
+
+        // 模拟右窗（访达）最小宽度 880px 超过 1512px 屏幕半屏时，右窗贴右、左窗自动让出剩余宽度不重叠
+        let macScreen = CGRect(x: 0, y: 33, width: 1512, height: 949)
+        let negotiated = WindowLayoutEngine.negotiateLeftRightFrames(
+            leftActualWidth: 744,
+            rightActualWidth: 880,
+            in: macScreen,
+            gap: 8
+        )
+        expect(negotiated.right.maxX == macScreen.maxX - 8, "right window must align flush with right safe edge")
+        expect(negotiated.left.maxX + 8 == negotiated.right.minX, "left and right windows must not overlap")
+
+        // 模拟上下两窗：下窗（微信）最小高度 520px，自动把上窗压到剩余高度避免重叠
+        let colBounds = CGRect(x: 760, y: 41, width: 744, height: 933)
+        let negV = WindowLayoutEngine.negotiateTopBottomFrames(
+            topActualHeight: 450,
+            bottomActualHeight: 520,
+            in: colBounds,
+            gap: 8
+        )
+        expect(negV.bottom.maxY == colBounds.maxY, "bottom window aligns with bottom safe edge")
+        expect(negV.top.maxY + 8 == negV.bottom.minY, "top and bottom windows must not overlap")
+
+        // 3 窗布局选出最难压矮的窗口放到全高列
+        expect(WindowLayoutEngine.preferredFullHeightIndexForThreeWindows(actualHeights: [360, 460, 520]) == 2, "tallest min-height window gets full height slot")
+
+        // 10. UserPreferences 菜单开关与窗口间距边界测试
+        let customPrefs = UserPreferences(
+            preferredTerminalID: "cmux",
+            customApps: [],
+            windowHotkeysEnabled: true,
+            windowGap: 12,
+            menuVisibility: MenuVisibility(
+                showCopyPath: true,
+                showNewFile: true,
+                showOCR: false,
+                showMoreCopy: false,
+                showOpenWith: true,
+                showWindowArrange: true
+            )
+        )
+        let encodedPrefs = try! JSONEncoder().encode(customPrefs)
+        let decodedPrefs = try! JSONDecoder().decode(UserPreferences.self, from: encodedPrefs)
+        expect(decodedPrefs.effectiveWindowGap == 12, "decoded windowGap == 12")
+        expect(decodedPrefs.effectiveMenuVisibility.showOCR == false, "decoded showOCR == false")
+        expect(UserPreferences(windowGap: 99).effectiveWindowGap == 24, "clamp oversized gap to 24")
+
+        // 11. UpdateChecker 语义化版本号对比测试
+        expect(UpdateChecker.isVersion("v1.1.0", newerThan: "1.0.0"), "v1.1.0 > 1.0.0")
+        expect(UpdateChecker.isVersion("1.10.0", newerThan: "1.2.0"), "1.10.0 > 1.2.0")
+        expect(!UpdateChecker.isVersion("v1.1.0", newerThan: "1.1.0"), "v1.1.0 == 1.1.0")
+        expect(!UpdateChecker.isVersion("1.0.9", newerThan: "1.1.0"), "1.0.9 < 1.1.0")
+
+        // 12. 隐藏文件偏好解析与旧版 MenuVisibility JSON 向后兼容测试
+        expect(FinderHiddenFilesHelper.parsePreferenceValue(true) == true, "parse bool true")
+        expect(FinderHiddenFilesHelper.parsePreferenceValue(false) == false, "parse bool false")
+        expect(FinderHiddenFilesHelper.parsePreferenceValue("YES") == true, "parse YES")
+        expect(FinderHiddenFilesHelper.parsePreferenceValue("0") == false, "parse 0")
+        expect(FinderHiddenFilesHelper.parsePreferenceValue(nil) == nil, "parse nil")
+        let legacyMenuJSON = """
+        {"showCopyPath":true,"showNewFile":true,"showOCR":false,"showMoreCopy":true,"showOpenWith":true,"showWindowArrange":false}
+        """.data(using: .utf8)!
+        let decodedLegacyMenu = try! JSONDecoder().decode(MenuVisibility.self, from: legacyMenuJSON)
+        expect(decodedLegacyMenu.showOCR == false, "legacy decode keeps showOCR")
+        expect(decodedLegacyMenu.showToggleHiddenFiles == true, "legacy decode defaults showToggleHiddenFiles to true")
+        expect(decodedLegacyMenu.showAIAssistant == true, "legacy decode defaults showAIAssistant to true")
+        expect(decodedLegacyMenu.showFileInspector == true, "legacy decode defaults showFileInspector to true")
+
+        // 13. BYOK AI 配置、本机 CLI 模式、URL 规范化、SSE 解析与批量智能重命名安全清洗测试
+        expect(!AIConfig.default.isReady, "default AIConfig is disabled")
+        expect(AIProviderPreset.deepseek.defaultModel == "deepseek-flash", "DeepSeek defaults to latest deepseek-flash")
+        let ollamaReady = AIConfig(enabled: true, mode: .api, preset: .ollama, baseURL: "http://localhost:11434/v1", model: "qwen3:8b", hasAPIKey: false)
+        expect(ollamaReady.isReady, "Ollama does not require API key")
+        let deepseekNoKey = AIConfig(enabled: true, mode: .api, preset: .deepseek, baseURL: "https://api.deepseek.com", model: "deepseek-flash", hasAPIKey: false)
+        expect(!deepseekNoKey.isReady, "DeepSeek requires API key")
+        let deepseekReady = AIConfig(enabled: true, mode: .api, preset: .deepseek, baseURL: "https://api.deepseek.com", model: "deepseek-flash", hasAPIKey: true)
+        expect(deepseekReady.isReady, "DeepSeek ready with API key")
+        let cliNoPath = AIConfig(enabled: true, mode: .localCLI, localCLI: .agy, localCLIPath: nil)
+        expect(!cliNoPath.isReady, "local CLI needs detected path")
+        let cliReady = AIConfig(enabled: true, mode: .localCLI, localCLI: .agy, localCLIPath: "/opt/homebrew/bin/agy")
+        expect(cliReady.isReady && cliReady.activeDisplayName == "Antigravity (agy)", "local CLI agy ready without API key")
+
+        expect(AIClient.resolveChatCompletionsURL(from: "https://api.deepseek.com")?.absoluteString == "https://api.deepseek.com/v1/chat/completions", "bare domain appends /v1/chat/completions")
+        expect(AIClient.resolveChatCompletionsURL(from: "https://api.deepseek.com/v1/")?.absoluteString == "https://api.deepseek.com/v1/chat/completions", "/v1/ appends /chat/completions")
+        expect(AIClient.resolveChatCompletionsURL(from: "https://ark.cn-beijing.volces.com/api/v3")?.absoluteString == "https://ark.cn-beijing.volces.com/api/v3/chat/completions", "ark /api/v3 appends /chat/completions")
+        expect(AIClient.resolveChatCompletionsURL(from: "https://generativelanguage.googleapis.com/v1beta/openai")?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini openai compat appends /chat/completions")
+        expect(AIClient.resolveChatCompletionsURL(from: "https://example.com/v1/chat/completions")?.absoluteString == "https://example.com/v1/chat/completions", "full endpoint kept as-is")
+        expect(AIClient.resolveChatCompletionsURL(from: "not-a-url") == nil, "invalid URL rejected")
+
+        let sseChunk = #"data: {"choices":[{"delta":{"content":"你好"}}]}"#
+        let parsedSSE = AIClient.parseSSELine(sseChunk)
+        expect(parsedSSE.delta == "你好" && !parsedSSE.done, "SSE delta parsed")
+        expect(AIClient.parseSSELine("data: [DONE]").done, "SSE [DONE] parsed")
+
+        let rawRenameJSON = """
+        ```json
+        ["2026-12_滴滴发票_48元.pdf", "报错/截图:测试", "../evil.txt"]
+        ```
+        """
+        let renamed = AIClient.parseBatchRenameSuggestions(
+            from: rawRenameJSON,
+            originalNames: ["12345.pdf", "IMG_001.png", "note.txt"]
+        )
+        expect(renamed.count == 3, "batch rename preserves count")
+        expect(renamed[0] == "2026-12_滴滴发票_48元.pdf", "valid suggested name kept")
+        expect(renamed[1].hasSuffix(".png") && !renamed[1].contains("/") && !renamed[1].contains(":"), "illegal chars sanitized & ext preserved")
+        expect(renamed[2] == "note.txt" || (!renamed[2].contains("/") && !renamed[2].contains("..") && renamed[2].hasSuffix(".txt")), "path traversal sanitized")
+
+        // 14. 文件详情 SHA-256 / MD5 真实流式哈希计算校验
+        let hashFile = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("sparkdot_hash_test_\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: hashFile) }
+        try! "SparkDot".data(using: .utf8)!.write(to: hashFile)
+        expect(FileInspectorWindowController.computeSHA256(for: hashFile)?.count == 64, "SHA-256 length == 64")
+        expect(FileInspectorWindowController.computeMD5(for: hashFile)?.count == 32, "MD5 length == 32")
+        expect(FileInspectorWindowController.fileSizeBytes(of: hashFile) == 8, "fileSizeBytes == 8")
+
+        // 15. 免 Key 极速翻译语言判定与响应解析测试
+        expect(FastTranslator.isMostlyChinese("这是一段中文说明 hello"), "detects mostly Chinese")
+        expect(!FastTranslator.isMostlyChinese("Hello world, fast translation test"), "detects mostly English")
+        let mockGTX = #"[[["你好世界\n","Hello world\n",null,null,10],["第二行","Second line",null,null,10]]]"#.data(using: .utf8)!
+        let parsedGTX = FastTranslator.parseGoogleGTXResponse(mockGTX)
+        expect(parsedGTX == "你好世界\n第二行", "parseGoogleGTXResponse concatenates segments")
+        let aligned = FastTranslator.alignTranslatedLines("你好世界\n第二行", expectedCount: 2, fallbackOriginals: ["A", "B"])
+        expect(aligned == ["你好世界", "第二行"], "alignTranslatedLines maps 1:1")
+
+        // 16. 国际化 AppLanguage 编解码兼容 + AI 多轮追问请求构造测试
+        let emptyDecodedPrefs = try! JSONDecoder().decode(UserPreferences.self, from: "{\"customApps\":[]}".data(using: .utf8)!)
+        expect(emptyDecodedPrefs.effectiveAppLanguage == .system, "default appLanguage falls back to .system")
+        var enPrefs = UserPreferences()
+        enPrefs.appLanguage = .en
+        let roundTripPrefs = try! JSONDecoder().decode(UserPreferences.self, from: try! JSONEncoder().encode(enPrefs))
+        expect(roundTripPrefs.effectiveAppLanguage == .en, "appLanguage .en round-trip")
+
+        let multiReq = try! AIClient.buildMultiTurnRequest(
+            config: deepseekReady,
+            apiKey: "sk-test",
+            systemPrompt: "You are helpful.",
+            messages: [
+                AIChatMessage(role: "user", text: "What is this error?", imageDataURI: nil),
+                AIChatMessage(role: "assistant", text: "It is a timeout error.", imageDataURI: nil),
+                AIChatMessage(role: "user", text: "How do I fix it?", imageDataURI: nil)
+            ],
+            stream: true,
+            maxTokens: 1024
+        )
+        if let body = multiReq.httpBody,
+           let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           let msgs = obj["messages"] as? [[String: Any]] {
+            expect(msgs.count == 4, "multi-turn payload has system + 3 messages")
+        } else {
+            expect(false, "multi-turn payload json decodable")
+        }
+
+        // 17. 原生 Markdown 富文本渲染测试（标题、粗体、行内代码、代码块与列表）
+        let mdSample = """
+        ### 根因分析
+        - 请检查 **代理设置** 与 `HTTP_PROXY`
+        ```bash
+        echo "ok"
+        ```
+        """
+        let renderedMD = MarkdownLiteRenderer.render(mdSample).string
+        expect(renderedMD.contains("根因分析") && !renderedMD.contains("###"), "heading hashes stripped")
+        expect(renderedMD.contains("• 请检查 代理设置") && !renderedMD.contains("**"), "bold markers stripped & bullet formatted")
+        expect(renderedMD.contains("HTTP_PROXY") && !renderedMD.contains("`"), "inline code & fences stripped")
+        expect(renderedMD.contains("echo \"ok\""), "code block content preserved")
+
+        // 18. IPC 随机鉴权令牌校验 + 提字自动复制默认关闭测试
+        let tok = IPCAuthToken.ensureToken()
+        expect(tok.count >= 64, "ipc auth token has >= 64 hex chars")
+        expect(IPCAuthToken.isValid(tok), "ipc auth token validates exact match")
+        expect(!IPCAuthToken.isValid(nil), "ipc auth rejects nil token")
+        expect(!IPCAuthToken.isValid(""), "ipc auth rejects empty token")
+        expect(!IPCAuthToken.isValid(String(tok.dropLast()) + (tok.hasSuffix("a") ? "b" : "a")), "ipc auth rejects tampered token")
+        if let actionURL = FileCreationHelper.makeActionURL(action: "copy-path", queryItems: [URLQueryItem(name: "path", value: "/tmp/a.txt")]),
+           let comps = URLComponents(url: actionURL, resolvingAgainstBaseURL: false) {
+            let embedded = comps.queryItems?.first(where: { $0.name == "token" })?.value
+            expect(embedded == tok, "makeActionURL automatically embeds shared token")
+        } else {
+            expect(false, "makeActionURL produces valid URL")
+        }
+        expect(!emptyDecodedPrefs.effectiveAutoCopyOCRResult, "autoCopyOCRResult defaults to false")
+        var ocrAutoPrefs = UserPreferences()
+        ocrAutoPrefs.autoCopyOCRResult = true
+        let decodedOCRAuto = try! JSONDecoder().decode(UserPreferences.self, from: try! JSONEncoder().encode(ocrAutoPrefs))
+        expect(decodedOCRAuto.effectiveAutoCopyOCRResult, "autoCopyOCRResult round-trip true")
+
+        // 19. 老用户平滑迁移测试（MenuSpark → SparkDot）：偏好、模板、隐藏状态、0600 密钥与 LaunchAgent，且保留旧目录
+        let migRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sparkdot_mig_test_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: migRoot) }
+        let oldSup = migRoot.appendingPathComponent("oldSupport", isDirectory: true)
+        let newSup = migRoot.appendingPathComponent("newSupport", isDirectory: true)
+        let oldPriv = migRoot.appendingPathComponent("oldPrivate", isDirectory: true)
+        let newPriv = migRoot.appendingPathComponent("newPrivate", isDirectory: true)
+        let agentsDir = migRoot.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let oldAgent = agentsDir.appendingPathComponent("io.github.menuspark.MenuSpark.plist")
+        let newAgent = agentsDir.appendingPathComponent("io.github.leeue14.SparkDot.plist")
+        try! FileManager.default.createDirectory(at: oldSup.appendingPathComponent("Templates", isDirectory: true), withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: oldPriv, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: agentsDir, withIntermediateDirectories: true)
+        try! "{\"appLanguage\":\"en\"}".data(using: .utf8)!.write(to: oldSup.appendingPathComponent("preferences.json"))
+        try! "{\"showHidden\":true}".data(using: .utf8)!.write(to: oldSup.appendingPathComponent("hidden_files_state.json"))
+        try! "print('hi')\n".data(using: .utf8)!.write(to: oldSup.appendingPathComponent("Templates/demo.py"))
+        try! "sk-legacy-secret-123".data(using: .utf8)!.write(to: oldPriv.appendingPathComponent("ai_api_key.secret"))
+        try! "<plist/>".data(using: .utf8)!.write(to: oldAgent)
+
+        let migSummary = LegacyMigrationHelper.migrateFromMenuSparkIfNeeded(
+            sourceSupportDir: oldSup,
+            targetSupportDir: newSup,
+            sourcePrivateDir: oldPriv,
+            targetPrivateDir: newPriv,
+            legacyLaunchAgent: oldAgent,
+            newLaunchAgent: newAgent,
+            newExecutablePath: "/Applications/SparkDot.app/Contents/MacOS/SparkDot"
+        )
+        expect(migSummary.migratedPreferences, "migrates preferences.json")
+        expect(migSummary.migratedHiddenState, "migrates hidden_files_state.json")
+        expect(migSummary.migratedTemplatesCount == 1, "migrates Templates count == 1")
+        expect(migSummary.migratedAPIKey, "migrates ai_api_key.secret")
+        expect(migSummary.migratedLaunchAgent, "migrates LaunchAgent plist")
+        expect(FileManager.default.fileExists(atPath: oldSup.appendingPathComponent("preferences.json").path), "preserves legacy support directory")
+        expect(FileManager.default.fileExists(atPath: oldPriv.appendingPathComponent("ai_api_key.secret").path), "preserves legacy private key file")
+        expect(!FileManager.default.fileExists(atPath: oldAgent.path), "removes legacy LaunchAgent plist")
+        expect(FileManager.default.fileExists(atPath: newAgent.path), "creates new SparkDot LaunchAgent plist")
+        let migratedKey = try? String(contentsOf: newPriv.appendingPathComponent("ai_api_key.secret"), encoding: .utf8)
+        expect(migratedKey == "sk-legacy-secret-123", "migrated API key matches exact content")
+        let keyPerms = (try? FileManager.default.attributesOfItem(atPath: newPriv.appendingPathComponent("ai_api_key.secret").path)[.posixPermissions] as? Int) ?? 0
+        expect((keyPerms & 0o777) == 0o600, "migrated API key keeps 0600 permissions")
+        let migSecond = LegacyMigrationHelper.migrateFromMenuSparkIfNeeded(
+            sourceSupportDir: oldSup,
+            targetSupportDir: newSup,
+            sourcePrivateDir: oldPriv,
+            targetPrivateDir: newPriv,
+            legacyLaunchAgent: oldAgent,
+            newLaunchAgent: newAgent,
+            newExecutablePath: "/Applications/SparkDot.app/Contents/MacOS/SparkDot"
+        )
+        expect(migSecond == LegacyMigrationHelper.MigrationSummary(), "migration is idempotent on second launch")
+
+        // 20. 自更新 SHA256SUMS 解析与文件流式校验测试
+        let sampleSums = """
+        3b8a85056c8a15ebde774f6601358e15ab88b7d37a1c72d066923dacbe2d3ee4  SparkDot-v1.3.0-universal.dmg
+        5336030ad6fa8a8160155e74dc975ccae940b909151804628e023c536de7697b *SparkDot-v1.3.0-universal.zip
+        """
+        expect(
+            UpdateChecker.parseExpectedSHA256(from: sampleSums, fileName: "SparkDot-v1.3.0-universal.zip") == "5336030ad6fa8a8160155e74dc975ccae940b909151804628e023c536de7697b",
+            "parseExpectedSHA256 matches zip entry with leading star"
+        )
+        expect(
+            UpdateChecker.parseExpectedSHA256(from: sampleSums, fileName: "SparkDot-v1.3.0-universal.dmg") == "3b8a85056c8a15ebde774f6601358e15ab88b7d37a1c72d066923dacbe2d3ee4",
+            "parseExpectedSHA256 matches dmg entry"
+        )
+        expect(UpdateChecker.parseExpectedSHA256(from: sampleSums, fileName: "missing.zip") == nil, "parseExpectedSHA256 returns nil on missing file")
+        expect(UpdateChecker.computeFileSHA256(at: hashFile)?.count == 64, "UpdateChecker.computeFileSHA256 computes 64-char sha256")
+
+        // 21. 长文本翻译自动分块与 POST 表单编码测试（彻底消除 480 字截断）
+        let longBlocks = (1...25).map { "Line \($0): An electric vehicle stores electrical energy in a rechargeable battery pack." }
+        let gtxChunks = FastTranslator.splitIntoChunks(longBlocks, maxChars: 1600, maxItems: 22)
+        expect(gtxChunks.count == 2, "25 long lines split into 2 GTX chunks")
+        expect(gtxChunks[0].startIndex == 0 && gtxChunks[0].blocks.count <= 22, "first chunk starts at 0 within limit")
+        expect(gtxChunks.reduce(0) { $0 + $1.blocks.count } == longBlocks.count, "all blocks preserved across chunks")
+        let mmChunks = FastTranslator.splitIntoChunks(longBlocks, maxChars: 420, maxItems: 6)
+        expect(mmChunks.count >= 5, "MyMemory splits long text into <=420 char chunks")
+        expect(mmChunks.reduce(0) { $0 + $1.blocks.count } == longBlocks.count, "MyMemory chunks lose 0 blocks")
+        let superLong = String(repeating: "Electric vehicles require less routine maintenance. ", count: 25)
+        let splitParts = FastTranslator.splitLongText(superLong, maxChars: 420)
+        expect(splitParts.count >= 3 && splitParts.allSatisfy { $0.count <= 420 }, "splitLongText bounds every segment <= 420 chars")
+        let encoded = FastTranslator.formURLEncoded("a+b&c=d\ne")
+        expect(!encoded.contains("+") && !encoded.contains("&") && !encoded.contains("\n"), "formURLEncoded escapes +, &, and newline")
+
+        print("Unit tests finished: \(passed) passed, \(failed) failed")
+        exit(failed == 0 ? 0 : 1)
+    }
+}

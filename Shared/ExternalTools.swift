@@ -1,0 +1,844 @@
+import Cocoa
+import Foundation
+
+enum ExternalToolCategory: String, Codable {
+    case terminal
+    case editor
+    case aiCLI
+}
+
+enum ExternalToolKind: String, Codable {
+    case app
+    case terminalCLI
+}
+
+struct ExternalTool: Codable, Equatable {
+    let id: String
+    let name: String
+    let category: ExternalToolCategory
+    let kind: ExternalToolKind
+    let targetPath: String
+    let sfSymbol: String
+    let cliCommand: String?
+    let isCustom: Bool
+
+    init(
+        id: String,
+        name: String,
+        category: ExternalToolCategory,
+        kind: ExternalToolKind,
+        targetPath: String,
+        sfSymbol: String,
+        cliCommand: String? = nil,
+        isCustom: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.category = category
+        self.kind = kind
+        self.targetPath = targetPath
+        self.sfSymbol = sfSymbol
+        self.cliCommand = cliCommand
+        self.isCustom = isCustom
+    }
+}
+
+struct CustomAppEntry: Codable, Equatable {
+    let id: String
+    let name: String
+    let category: ExternalToolCategory
+    let appPath: String
+}
+
+struct MenuVisibility: Codable, Equatable {
+    var showCopyPath: Bool
+    var showNewFile: Bool
+    var showOCR: Bool
+    var showMoreCopy: Bool
+    var showOpenWith: Bool
+    var showWindowArrange: Bool
+    var showToggleHiddenFiles: Bool
+    var showAIAssistant: Bool
+    var showFileInspector: Bool
+
+    init(
+        showCopyPath: Bool = true,
+        showNewFile: Bool = true,
+        showOCR: Bool = true,
+        showMoreCopy: Bool = true,
+        showOpenWith: Bool = true,
+        showWindowArrange: Bool = true,
+        showToggleHiddenFiles: Bool = true,
+        showAIAssistant: Bool = true,
+        showFileInspector: Bool = true
+    ) {
+        self.showCopyPath = showCopyPath
+        self.showNewFile = showNewFile
+        self.showOCR = showOCR
+        self.showMoreCopy = showMoreCopy
+        self.showOpenWith = showOpenWith
+        self.showWindowArrange = showWindowArrange
+        self.showToggleHiddenFiles = showToggleHiddenFiles
+        self.showAIAssistant = showAIAssistant
+        self.showFileInspector = showFileInspector
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        showCopyPath = try c.decodeIfPresent(Bool.self, forKey: .showCopyPath) ?? true
+        showNewFile = try c.decodeIfPresent(Bool.self, forKey: .showNewFile) ?? true
+        showOCR = try c.decodeIfPresent(Bool.self, forKey: .showOCR) ?? true
+        showMoreCopy = try c.decodeIfPresent(Bool.self, forKey: .showMoreCopy) ?? true
+        showOpenWith = try c.decodeIfPresent(Bool.self, forKey: .showOpenWith) ?? true
+        showWindowArrange = try c.decodeIfPresent(Bool.self, forKey: .showWindowArrange) ?? true
+        showToggleHiddenFiles = try c.decodeIfPresent(Bool.self, forKey: .showToggleHiddenFiles) ?? true
+        showAIAssistant = try c.decodeIfPresent(Bool.self, forKey: .showAIAssistant) ?? true
+        showFileInspector = try c.decodeIfPresent(Bool.self, forKey: .showFileInspector) ?? true
+    }
+
+    static let allEnabled = MenuVisibility()
+}
+
+/// 访达隐藏文件（AppleShowAllFiles）读写与跨沙盒状态同步工具
+enum FinderHiddenFilesHelper {
+    private static let finderDomain = "com.apple.finder" as CFString
+    private static let key = "AppleShowAllFiles" as CFString
+
+    static var stateFileURL: URL {
+        AppConfig.appSupportDirectoryURL.appendingPathComponent("hidden_files_state.json")
+    }
+
+    static func parsePreferenceValue(_ raw: Any?) -> Bool? {
+        guard let raw = raw else { return nil }
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        if let s = raw as? String {
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "yes", "1": return true
+            case "false", "no", "0": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    /// 宿主 App 读取系统真实状态，并同步缓存供沙盒扩展读取
+    static func readSystemStateAndSyncCache() -> Bool {
+        CFPreferencesAppSynchronize(finderDomain)
+        let raw = CFPreferencesCopyAppValue(key, finderDomain)
+        let shown = parsePreferenceValue(raw) ?? false
+        saveCachedState(shown)
+        return shown
+    }
+
+    /// 沙盒扩展读取当前状态：优先尝试读取系统实时偏好，失败或为空时回退共享缓存
+    static func readStateForExtension() -> Bool {
+        CFPreferencesAppSynchronize(finderDomain)
+        if let raw = CFPreferencesCopyAppValue(key, finderDomain),
+           let parsed = parsePreferenceValue(raw) {
+            return parsed
+        }
+        return loadCachedState()
+    }
+
+    static func saveCachedState(_ shown: Bool) {
+        try? FileManager.default.createDirectory(at: AppConfig.appSupportDirectoryURL, withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: ["showHiddenFiles": shown]) {
+            try? data.write(to: stateFileURL, options: .atomic)
+        }
+    }
+
+    static func loadCachedState() -> Bool {
+        guard let data = try? Data(contentsOf: stateFileURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let shown = obj["showHiddenFiles"] as? Bool else {
+            return false
+        }
+        return shown
+    }
+}
+
+enum CaptureShortcutPreset: String, Codable, CaseIterable {
+    case optionS = "optionS"
+    case ctrlOptionS = "ctrlOptionS"
+    case shiftCmd2 = "shiftCmd2"
+    case disabled = "disabled"
+
+    var displayTitle: String {
+        switch self {
+        case .optionS:     return L("⌥S（Option + S · 单手最顺手）", "⌥S (Option + S · One-Handed)")
+        case .ctrlOptionS: return L("⌃⌥S（Control + Option + S）", "⌃⌥S (Control + Option + S)")
+        case .shiftCmd2:   return L("⇧⌘2（Shift + Command + 2）", "⇧⌘2 (Shift + Command + 2)")
+        case .disabled:    return L("关闭截图快捷键", "Disable Shortcut")
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .optionS:     return "⌥S"
+        case .ctrlOptionS: return "⌃⌥S"
+        case .shiftCmd2:   return "⇧⌘2"
+        case .disabled:    return ""
+        }
+    }
+}
+
+enum AIProviderPreset: String, Codable, CaseIterable {
+    case deepseek = "deepseek"
+    case openai = "openai"
+    case volcengineArk = "volcengineArk"
+    case qwen = "qwen"
+    case gemini = "gemini"
+    case ollama = "ollama"
+    case custom = "custom"
+
+    var displayTitle: String {
+        switch self {
+        case .deepseek:      return L("DeepSeek（推荐 · V4.1-Flash 原生多模态）", "DeepSeek (Recommended · Native Vision)")
+        case .openai:        return L("OpenAI（GPT-5 / GPT-6 系列）", "OpenAI (GPT-5 / GPT-6)")
+        case .volcengineArk: return L("火山方舟（豆包 Doubao-Seed 2.0）", "Volcengine Ark (Doubao-Seed 2.0)")
+        case .qwen:          return L("阿里云百炼（通义千问 Qwen3 / Qwen4）", "Alibaba DashScope (Qwen3 / Qwen4)")
+        case .gemini:        return L("Google Gemini（OpenAI 兼容端点）", "Google Gemini (OpenAI Compatible)")
+        case .ollama:        return L("本地 Ollama（免费离线 · 免 Key）", "Local Ollama (Free Offline · No Key)")
+        case .custom:        return L("自定义 OpenAI 兼容接口（中转站 / OpenRouter）", "Custom OpenAI-Compatible Endpoint")
+        }
+    }
+
+    var defaultBaseURL: String {
+        switch self {
+        case .deepseek:      return "https://api.deepseek.com"
+        case .openai:        return "https://api.openai.com/v1"
+        case .volcengineArk: return "https://ark.cn-beijing.volces.com/api/v3"
+        case .qwen:          return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        case .gemini:        return "https://generativelanguage.googleapis.com/v1beta/openai"
+        case .ollama:        return "http://localhost:11434/v1"
+        case .custom:        return ""
+        }
+    }
+
+    var recommendedModels: [String] {
+        switch self {
+        case .deepseek:      return ["deepseek-flash", "deepseek-v4-pro"]
+        case .openai:        return ["gpt-6-luna", "gpt-5-mini", "gpt-6.2-sol"]
+        case .volcengineArk: return ["doubao-seed-2.0-lite", "doubao-seed-2.0-pro", "doubao-seed-2.1-turbo"]
+        case .qwen:          return ["qwen-plus", "qwen3.8-flash", "qwen4-max"]
+        case .gemini:        return ["gemini-2.5-flash", "gemini-2.5-pro"]
+        case .ollama:        return ["qwen3:8b", "qwen2.5:7b", "llama3.2"]
+        case .custom:        return []
+        }
+    }
+
+    var defaultModel: String {
+        recommendedModels.first ?? ""
+    }
+
+    var requiresAPIKey: Bool {
+        self != .ollama
+    }
+
+    var modelPlaceholder: String {
+        switch self {
+        case .volcengineArk: return L("选择模型或填入推理接入点 ID（ep-...）", "Pick a model or enter Endpoint ID (ep-...)")
+        case .ollama:        return L("例如 qwen3:8b / qwen2.5:7b", "e.g. qwen3:8b / qwen2.5:7b")
+        default:             return L(
+            "可下拉选择或手输任意模型名（如 \(defaultModel.isEmpty ? "deepseek-flash" : defaultModel)）",
+            "Select or type any model ID (e.g. \(defaultModel.isEmpty ? "deepseek-flash" : defaultModel))"
+        )
+        }
+    }
+}
+
+enum AIEngineMode: String, Codable, CaseIterable {
+    case api = "api"
+    case localCLI = "localCLI"
+
+    var displayTitle: String {
+        switch self {
+        case .api:      return L("API 接口（自带 Key / Ollama）", "API Endpoint (BYOK / Ollama)")
+        case .localCLI: return L("本机官方 CLI（免 Key · 用订阅额度）", "Local CLI (No Key · Subscription)")
+        }
+    }
+}
+
+enum LocalAICLIProvider: String, Codable, CaseIterable {
+    case agy = "agy"
+    case claude = "claude"
+    case codex = "codex"
+    case gemini = "gemini"
+
+    var displayTitle: String {
+        switch self {
+        case .agy:    return L("Antigravity CLI (agy · 反重力订阅)", "Antigravity CLI (agy)")
+        case .claude: return L("Claude Code CLI (claude · Claude 订阅)", "Claude Code CLI (claude)")
+        case .codex:  return L("Codex CLI (codex · ChatGPT/Codex 订阅)", "Codex CLI (codex)")
+        case .gemini: return L("Gemini CLI (gemini · Google 账号)", "Gemini CLI (gemini)")
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .agy:    return "Antigravity (agy)"
+        case .claude: return "Claude Code"
+        case .codex:  return "Codex CLI"
+        case .gemini: return "Gemini CLI"
+        }
+    }
+
+    var binaryName: String { rawValue }
+}
+
+struct AIConfig: Codable, Equatable {
+    var enabled: Bool
+    var mode: AIEngineMode
+    var preset: AIProviderPreset
+    var baseURL: String
+    var model: String
+    var visionEnabled: Bool
+    /// 仅存储“是否已保存 Key”的布尔状态供 UI 与沙盒扩展判断，真实密钥独立存于 0600 私有凭据库
+    var hasAPIKey: Bool
+    /// 本机官方 CLI 订阅模式配置
+    var localCLI: LocalAICLIProvider
+    var localCLIPath: String?
+
+    init(
+        enabled: Bool = false,
+        mode: AIEngineMode = .api,
+        preset: AIProviderPreset = .deepseek,
+        baseURL: String = AIProviderPreset.deepseek.defaultBaseURL,
+        model: String = AIProviderPreset.deepseek.defaultModel,
+        visionEnabled: Bool = false,
+        hasAPIKey: Bool = false,
+        localCLI: LocalAICLIProvider = .agy,
+        localCLIPath: String? = nil
+    ) {
+        self.enabled = enabled
+        self.mode = mode
+        self.preset = preset
+        self.baseURL = baseURL
+        self.model = model
+        self.visionEnabled = visionEnabled
+        self.hasAPIKey = hasAPIKey
+        self.localCLI = localCLI
+        self.localCLIPath = localCLIPath
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        mode = try c.decodeIfPresent(AIEngineMode.self, forKey: .mode) ?? .api
+        preset = try c.decodeIfPresent(AIProviderPreset.self, forKey: .preset) ?? .deepseek
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? preset.defaultBaseURL
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? preset.defaultModel
+        visionEnabled = try c.decodeIfPresent(Bool.self, forKey: .visionEnabled) ?? false
+        hasAPIKey = try c.decodeIfPresent(Bool.self, forKey: .hasAPIKey) ?? false
+        localCLI = try c.decodeIfPresent(LocalAICLIProvider.self, forKey: .localCLI) ?? .agy
+        localCLIPath = try c.decodeIfPresent(String.self, forKey: .localCLIPath)
+    }
+
+    var isReady: Bool {
+        guard enabled else { return false }
+        switch mode {
+        case .api:
+            let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedURL.isEmpty, !trimmedModel.isEmpty else { return false }
+            return !preset.requiresAPIKey || hasAPIKey
+        case .localCLI:
+            let path = (localCLIPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !path.isEmpty
+        }
+    }
+
+    var activeDisplayName: String {
+        switch mode {
+        case .api:      return model.isEmpty ? preset.rawValue : model
+        case .localCLI: return localCLI.shortName
+        }
+    }
+
+    static let `default` = AIConfig()
+}
+
+struct UserPreferences: Codable, Equatable {
+    var preferredTerminalID: String?
+    var customApps: [CustomAppEntry]
+    var windowHotkeysEnabled: Bool?
+    var windowGap: Double?
+    var menuVisibility: MenuVisibility?
+    var captureShortcut: CaptureShortcutPreset?
+    var autoCheckUpdates: Bool?
+    var lastNotifiedVersion: String?
+    var lastUpdateCheckTimestamp: Double?
+    var aiConfig: AIConfig?
+    var appLanguage: AppLanguage?
+    var autoCopyOCRResult: Bool?
+
+    init(
+        preferredTerminalID: String? = nil,
+        customApps: [CustomAppEntry] = [],
+        windowHotkeysEnabled: Bool? = false,
+        windowGap: Double? = 8.0,
+        menuVisibility: MenuVisibility? = .allEnabled,
+        captureShortcut: CaptureShortcutPreset? = .optionS,
+        autoCheckUpdates: Bool? = true,
+        lastNotifiedVersion: String? = nil,
+        lastUpdateCheckTimestamp: Double? = nil,
+        aiConfig: AIConfig? = nil,
+        appLanguage: AppLanguage? = nil,
+        autoCopyOCRResult: Bool? = false
+    ) {
+        self.preferredTerminalID = preferredTerminalID
+        self.customApps = customApps
+        self.windowHotkeysEnabled = windowHotkeysEnabled
+        self.windowGap = windowGap
+        self.menuVisibility = menuVisibility
+        self.captureShortcut = captureShortcut
+        self.autoCheckUpdates = autoCheckUpdates
+        self.lastNotifiedVersion = lastNotifiedVersion
+        self.lastUpdateCheckTimestamp = lastUpdateCheckTimestamp
+        self.aiConfig = aiConfig
+        self.appLanguage = appLanguage
+        self.autoCopyOCRResult = autoCopyOCRResult
+    }
+
+    var effectiveWindowGap: CGFloat {
+        let raw = windowGap ?? 8.0
+        return CGFloat(min(max(raw, 0.0), 24.0))
+    }
+
+    var effectiveMenuVisibility: MenuVisibility {
+        menuVisibility ?? .allEnabled
+    }
+
+    var effectiveCaptureShortcut: CaptureShortcutPreset {
+        captureShortcut ?? .optionS
+    }
+
+    var effectiveAutoCheckUpdates: Bool {
+        autoCheckUpdates ?? true
+    }
+
+    var effectiveAIConfig: AIConfig {
+        aiConfig ?? .default
+    }
+
+    var effectiveAppLanguage: AppLanguage {
+        appLanguage ?? .system
+    }
+
+    var effectiveAutoCopyOCRResult: Bool {
+        autoCopyOCRResult ?? false
+    }
+
+    static let empty = UserPreferences()
+}
+
+enum ExternalToolManager {
+    static var cacheFileURL: URL {
+        AppConfig.appSupportDirectoryURL.appendingPathComponent("tools.json")
+    }
+
+    static var iconsDirectoryURL: URL {
+        AppConfig.appSupportDirectoryURL.appendingPathComponent("icons", isDirectory: true)
+    }
+
+    static var preferencesFileURL: URL {
+        AppConfig.appSupportDirectoryURL.appendingPathComponent("preferences.json")
+    }
+
+    static func cachedIconURL(for toolID: String) -> URL {
+        iconsDirectoryURL.appendingPathComponent("\(toolID).png")
+    }
+
+    /// 探测本机已安装的官方 AI CLI 路径（用于免 Key 订阅额度模式）
+    static func resolveLocalAICLIPath(for provider: LocalAICLIProvider) -> String? {
+        let home = AppConfig.realHomeDirectoryURL.path
+        let candidates = [
+            "\(home)/.local/bin/\(provider.binaryName)",
+            "/opt/homebrew/bin/\(provider.binaryName)",
+            "/usr/local/bin/\(provider.binaryName)",
+            "\(home)/.npm-global/bin/\(provider.binaryName)",
+            "\(home)/.volta/bin/\(provider.binaryName)",
+            "\(home)/.bun/bin/\(provider.binaryName)"
+        ]
+        let fm = FileManager.default
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        // 登录 Shell 兜底（覆盖 nvm / mise / asdf 等版本管理器路径）
+        let task = Process()
+        let outPipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        task.arguments = ["-lc", "command -v \(provider.binaryName) 2>/dev/null || true"]
+        task.standardOutput = outPipe
+        task.standardError = Pipe()
+        if (try? task.run()) != nil {
+            task.waitUntilExit()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            if let resolved = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !resolved.isEmpty,
+               fm.isExecutableFile(atPath: resolved) {
+                return resolved
+            }
+        }
+        return nil
+    }
+
+    /// 第三方终端默认优先级（用户未手动选择时按此顺序选首款已安装的终端）
+    static let terminalPriorityOrder: [String] = [
+        "cmux", "ghostty", "iterm", "warp", "wezterm", "kitty", "alacritty",
+        "wave", "tabby", "hyper", "orcaterm", "xterminal", "terminal"
+    ]
+
+    private struct AppSpec {
+        let id: String
+        let name: String
+        let bundleIDs: [String]
+        let fallbackPaths: [String]
+        let symbol: String
+    }
+
+    private struct CLISpec {
+        let id: String
+        let baseName: String
+        let binary: String
+        let symbol: String
+    }
+
+    // MARK: - Preferences
+
+    static func loadPreferences() -> UserPreferences {
+        if let data = try? Data(contentsOf: preferencesFileURL),
+           let prefs = try? JSONDecoder().decode(UserPreferences.self, from: data) {
+            return prefs
+        }
+        return .empty
+    }
+
+    static func savePreferences(_ prefs: UserPreferences) {
+        let dir = AppConfig.appSupportDirectoryURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(prefs) {
+            try? data.write(to: preferencesFileURL, options: .atomic)
+        }
+    }
+
+    /// 解析当前生效的默认终端（优先用户配置，其次自动选择已安装的第三方主力终端，最后兜底系统 Terminal）
+    static func resolvePreferredTerminal(from tools: [ExternalTool], prefs: UserPreferences? = nil) -> ExternalTool? {
+        let terminals = tools.filter { $0.category == .terminal }
+        let p = prefs ?? loadPreferences()
+
+        if let preferredID = p.preferredTerminalID,
+           let match = terminals.first(where: { $0.id == preferredID }) {
+            return match
+        }
+        for id in terminalPriorityOrder {
+            if let match = terminals.first(where: { $0.id == id }) {
+                return match
+            }
+        }
+        return terminals.first
+    }
+
+    // MARK: - Detection
+
+    static func detectInstalledTools(preferences: UserPreferences? = nil) -> [ExternalTool] {
+        let fm = FileManager.default
+        let home = AppConfig.realHomeDirectoryURL.path
+        let prefs = preferences ?? loadPreferences()
+        var results: [ExternalTool] = []
+        var seenPaths: Set<String> = []
+
+        func findApp(_ spec: AppSpec) -> String? {
+            for bid in spec.bundleIDs {
+                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid),
+                   fm.fileExists(atPath: url.path) {
+                    return url.path
+                }
+            }
+            for path in spec.fallbackPaths {
+                if fm.fileExists(atPath: path) {
+                    return path
+                }
+            }
+            return nil
+        }
+
+        // 1. 主流终端探测
+        let terminals: [AppSpec] = [
+            AppSpec(id: "cmux", name: "cmux", bundleIDs: ["com.cmuxterm.app"], fallbackPaths: ["/Applications/cmux.app", "\(home)/Applications/cmux.app"], symbol: "terminal"),
+            AppSpec(id: "ghostty", name: "Ghostty", bundleIDs: ["com.mitchellh.ghostty"], fallbackPaths: ["/Applications/Ghostty.app", "\(home)/Applications/Ghostty.app"], symbol: "terminal"),
+            AppSpec(id: "iterm", name: "iTerm2", bundleIDs: ["com.googlecode.iterm2"], fallbackPaths: ["/Applications/iTerm.app", "\(home)/Applications/iTerm.app"], symbol: "terminal"),
+            AppSpec(id: "warp", name: "Warp", bundleIDs: ["dev.warp.Warp-Stable"], fallbackPaths: ["/Applications/Warp.app", "\(home)/Applications/Warp.app"], symbol: "terminal"),
+            AppSpec(id: "wezterm", name: "WezTerm", bundleIDs: ["com.github.wez.wezterm"], fallbackPaths: ["/Applications/WezTerm.app", "\(home)/Applications/WezTerm.app"], symbol: "terminal"),
+            AppSpec(id: "kitty", name: "Kitty", bundleIDs: ["net.kovidgoyal.kitty"], fallbackPaths: ["/Applications/kitty.app", "\(home)/Applications/kitty.app"], symbol: "terminal"),
+            AppSpec(id: "alacritty", name: "Alacritty", bundleIDs: ["org.alacritty"], fallbackPaths: ["/Applications/Alacritty.app", "\(home)/Applications/Alacritty.app"], symbol: "terminal"),
+            AppSpec(id: "wave", name: "Wave", bundleIDs: ["dev.commandline.waveterm"], fallbackPaths: ["/Applications/Wave.app", "\(home)/Applications/Wave.app"], symbol: "terminal"),
+            AppSpec(id: "tabby", name: "Tabby", bundleIDs: ["org.tabby"], fallbackPaths: ["/Applications/Tabby.app", "\(home)/Applications/Tabby.app"], symbol: "terminal"),
+            AppSpec(id: "hyper", name: "Hyper", bundleIDs: ["co.zeit.hyper"], fallbackPaths: ["/Applications/Hyper.app", "\(home)/Applications/Hyper.app"], symbol: "terminal"),
+            AppSpec(id: "orcaterm", name: "OrcaTerm", bundleIDs: ["com.orcaterm.app"], fallbackPaths: ["/Applications/OrcaTerm.app", "\(home)/Applications/OrcaTerm.app"], symbol: "terminal"),
+            AppSpec(id: "xterminal", name: "XTerminal", bundleIDs: ["cn.xterminal.www"], fallbackPaths: ["/Applications/XTerminal.app", "\(home)/Applications/XTerminal.app"], symbol: "terminal"),
+            AppSpec(id: "terminal", name: "终端 (Terminal)", bundleIDs: ["com.apple.Terminal"], fallbackPaths: ["/System/Applications/Utilities/Terminal.app"], symbol: "terminal")
+        ]
+        for t in terminals {
+            if let path = findApp(t), seenPaths.insert(path).inserted {
+                results.append(ExternalTool(id: t.id, name: t.name, category: .terminal, kind: .app, targetPath: path, sfSymbol: t.symbol))
+            }
+        }
+
+        // 用户自定义的终端
+        for custom in prefs.customApps where custom.category == .terminal {
+            if fm.fileExists(atPath: custom.appPath), seenPaths.insert(custom.appPath).inserted {
+                results.append(ExternalTool(
+                    id: custom.id,
+                    name: custom.name,
+                    category: .terminal,
+                    kind: .app,
+                    targetPath: custom.appPath,
+                    sfSymbol: "terminal",
+                    isCustom: true
+                ))
+            }
+        }
+
+        // 2. 编辑器 / AI IDE / JetBrains 全家桶
+        let editors: [AppSpec] = [
+            AppSpec(id: "antigravity", name: "Antigravity", bundleIDs: ["com.google.antigravity"], fallbackPaths: ["/Applications/Antigravity.app", "\(home)/Applications/Antigravity.app"], symbol: "sparkles"),
+            AppSpec(id: "cursor", name: "Cursor", bundleIDs: ["com.todesktop.230313mzl4w4u92"], fallbackPaths: ["/Applications/Cursor.app", "\(home)/Applications/Cursor.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "vscode", name: "VS Code", bundleIDs: ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"], fallbackPaths: ["/Applications/Visual Studio Code.app", "\(home)/Applications/Visual Studio Code.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "windsurf", name: "Windsurf", bundleIDs: ["com.exafunction.windsurf"], fallbackPaths: ["/Applications/Windsurf.app", "\(home)/Applications/Windsurf.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "zed", name: "Zed", bundleIDs: ["dev.zed.Zed"], fallbackPaths: ["/Applications/Zed.app", "\(home)/Applications/Zed.app"], symbol: "bolt.fill"),
+            AppSpec(id: "trae", name: "Trae", bundleIDs: ["com.trae.app", "cn.trae.app"], fallbackPaths: ["/Applications/Trae.app", "\(home)/Applications/Trae.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "goland", name: "GoLand", bundleIDs: ["com.jetbrains.goland"], fallbackPaths: ["/Applications/GoLand.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "idea", name: "IntelliJ IDEA", bundleIDs: ["com.jetbrains.intellij", "com.jetbrains.intellij.ce"], fallbackPaths: ["/Applications/IntelliJ IDEA.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "pycharm", name: "PyCharm", bundleIDs: ["com.jetbrains.pycharm", "com.jetbrains.pycharm.ce"], fallbackPaths: ["/Applications/PyCharm.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "webstorm", name: "WebStorm", bundleIDs: ["com.jetbrains.WebStorm"], fallbackPaths: ["/Applications/WebStorm.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "rubymine", name: "RubyMine", bundleIDs: ["com.jetbrains.rubymine"], fallbackPaths: ["/Applications/RubyMine.app"], symbol: "chevron.left.forwardslash.chevron.right"),
+            AppSpec(id: "sublime", name: "Sublime Text", bundleIDs: ["com.sublimetext.4", "com.sublimetext.3"], fallbackPaths: ["/Applications/Sublime Text.app"], symbol: "doc.plaintext"),
+            AppSpec(id: "obsidian", name: "Obsidian", bundleIDs: ["md.obsidian"], fallbackPaths: ["/Applications/Obsidian.app", "\(home)/Applications/Obsidian.app"], symbol: "book.closed"),
+            AppSpec(id: "typora", name: "Typora", bundleIDs: ["abnerworks.Typora"], fallbackPaths: ["/Applications/Typora.app"], symbol: "doc.richtext")
+        ]
+        for e in editors {
+            if let path = findApp(e), seenPaths.insert(path).inserted {
+                results.append(ExternalTool(id: e.id, name: e.name, category: .editor, kind: .app, targetPath: path, sfSymbol: e.symbol))
+            }
+        }
+
+        // 用户自定义的编辑器/应用
+        for custom in prefs.customApps where custom.category == .editor {
+            if fm.fileExists(atPath: custom.appPath), seenPaths.insert(custom.appPath).inserted {
+                results.append(ExternalTool(
+                    id: custom.id,
+                    name: custom.name,
+                    category: .editor,
+                    kind: .app,
+                    targetPath: custom.appPath,
+                    sfSymbol: "app.badge",
+                    isCustom: true
+                ))
+            }
+        }
+
+        // 3. AI CLI 探测，名称中标明当前默认使用的终端
+        let preferredTermName = resolvePreferredTerminal(from: results, prefs: prefs)?.name ?? "Terminal"
+        let cliSearchDirs = buildCLISearchDirs(home: home)
+        let shellResolvedMap = resolveCLIsViaLoginShell(["claude", "codex", "gemini", "aider"])
+
+        func findCLI(_ name: String) -> String? {
+            if let fromShell = shellResolvedMap[name], fm.isExecutableFile(atPath: fromShell) {
+                return fromShell
+            }
+            for dir in cliSearchDirs {
+                let full = "\(dir)/\(name)"
+                if fm.isExecutableFile(atPath: full) {
+                    return full
+                }
+            }
+            return nil
+        }
+
+        let clis: [CLISpec] = [
+            CLISpec(id: "cli-claude", baseName: "Claude Code", binary: "claude", symbol: "wand.and.stars"),
+            CLISpec(id: "cli-codex", baseName: "Codex CLI", binary: "codex", symbol: "cpu"),
+            CLISpec(id: "cli-gemini", baseName: "Gemini CLI", binary: "gemini", symbol: "sparkles"),
+            CLISpec(id: "cli-aider", baseName: "Aider", binary: "aider", symbol: "terminal.fill")
+        ]
+        for c in clis {
+            if let path = findCLI(c.binary) {
+                results.append(ExternalTool(
+                    id: c.id,
+                    name: "\(c.baseName) (\(preferredTermName))",
+                    category: .aiCLI,
+                    kind: .terminalCLI,
+                    targetPath: path,
+                    sfSymbol: c.symbol,
+                    cliCommand: path
+                ))
+            }
+        }
+
+        return results
+    }
+
+    private static func buildCLISearchDirs(home: String) -> [String] {
+        var dirs = [
+            "\(home)/.local/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.volta/bin",
+            "\(home)/.asdf/shims",
+            "\(home)/.local/share/mise/shims",
+            "\(home)/.npm-global/bin",
+            "\(home)/Library/pnpm",
+            "\(home)/.bun/bin",
+            "\(home)/.cargo/bin",
+            "/usr/bin"
+        ]
+        let nvmDir = "\(home)/.nvm/versions/node"
+        if let versions = try? FileManager.default.contentsOfDirectory(atPath: nvmDir) {
+            let sorted = versions.sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+            for ver in sorted.prefix(3) {
+                dirs.append("\(nvmDir)/\(ver)/bin")
+            }
+        }
+        return dirs
+    }
+
+    private static func resolveCLIsViaLoginShell(_ names: [String]) -> [String: String] {
+        let cmd = names.map { name in
+            "p=$(command -v \(name) 2>/dev/null || true); [ -n \"$p\" ] && printf '%s=%s\\n' '\(name)' \"$p\""
+        }.joined(separator: "; ")
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-lc", cmd]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+
+        do {
+            try process.run()
+            let deadline = Date().addingTimeInterval(2.0)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning {
+                process.terminate()
+                return [:]
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let output = String(data: data, encoding: .utf8) else { return [:] }
+            var map: [String: String] = [:]
+            for line in output.components(separatedBy: .newlines) {
+                let parts = line.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 {
+                    let key = String(parts[0]).trimmingCharacters(in: .whitespaces)
+                    let val = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                    if val.hasPrefix("/") {
+                        map[key] = val
+                    }
+                }
+            }
+            return map
+        } catch {
+            return [:]
+        }
+    }
+
+    @discardableResult
+    static func refreshAndSaveCache() -> [ExternalTool] {
+        let tools = detectInstalledTools()
+        let dir = AppConfig.appSupportDirectoryURL
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: iconsDirectoryURL, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(tools) {
+            try? data.write(to: cacheFileURL, options: .atomic)
+        }
+        cacheAppIcons(for: tools)
+        return tools
+    }
+
+    /// 在非沙盒宿主 App 中提取各软件的真实高清图标（32x32 @2x）缓存成 PNG，供沙盒 FinderSync 扩展零延迟加载
+    private static func cacheAppIcons(for tools: [ExternalTool]) {
+        let fm = FileManager.default
+        let claudeDesktopPath = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop")?.path
+            ?? (fm.fileExists(atPath: "/Applications/Claude.app") ? "/Applications/Claude.app" : nil)
+
+        for tool in tools {
+            let sourceAppPath: String?
+            if tool.kind == .app && fm.fileExists(atPath: tool.targetPath) {
+                sourceAppPath = tool.targetPath
+            } else if tool.id == "cli-claude", let claudeApp = claudeDesktopPath {
+                sourceAppPath = claudeApp
+            } else {
+                sourceAppPath = nil
+            }
+
+            let outURL = cachedIconURL(for: tool.id)
+            guard let appPath = sourceAppPath else {
+                try? fm.removeItem(at: outURL)
+                continue
+            }
+
+            let icon = NSWorkspace.shared.icon(forFile: appPath)
+            guard let pngData = renderIconPNG(icon, pixelSize: 32) else { continue }
+            try? pngData.write(to: outURL, options: .atomic)
+        }
+    }
+
+    private static func renderIconPNG(_ image: NSImage, pixelSize: Int) -> Data? {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelSize,
+            pixelsHigh: pixelSize,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(
+            in: NSRect(x: 0, y: 0, width: pixelSize, height: pixelSize),
+            from: .zero,
+            operation: .sourceOver,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    static func loadCachedTools() -> [ExternalTool] {
+        if let data = try? Data(contentsOf: cacheFileURL),
+           let tools = try? JSONDecoder().decode([ExternalTool].self, from: data),
+           !tools.isEmpty {
+            return tools
+        }
+        return [
+            ExternalTool(
+                id: "terminal",
+                name: "终端 (Terminal)",
+                category: .terminal,
+                kind: .app,
+                targetPath: "/System/Applications/Utilities/Terminal.app",
+                sfSymbol: "terminal"
+            )
+        ]
+    }
+
+    static func shellEscape(_ raw: String) -> String {
+        return "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func appleScriptEscape(_ raw: String) -> String {
+        return raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+}

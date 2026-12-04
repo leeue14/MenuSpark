@@ -1,0 +1,457 @@
+import Cocoa
+
+extension CaptureFreezeCanvasView {
+    // MARK: - Rendering
+
+    func renderFreezeCanvas(_ dirtyRect: NSRect) {
+        // 1. 绘制 1:1 冻结全屏原画
+        screenshot.draw(in: bounds, from: .zero, operation: .copy, fraction: 1.0)
+
+        // 2. 四周压暗蒙层（选框内完全透亮 1:1 清晰！）
+        NSColor.black.withAlphaComponent(0.38).setFill()
+        if selectionRect.width < 2 || selectionRect.height < 2 {
+            if hoveredWindowRect.width >= 20 && hoveredWindowRect.height >= 20 {
+                let maskPath = NSBezierPath(rect: bounds)
+                maskPath.append(NSBezierPath(rect: hoveredWindowRect))
+                maskPath.windingRule = .evenOdd
+                maskPath.fill()
+
+                accentGreen.withAlphaComponent(0.9).setStroke()
+                let border = NSBezierPath(rect: hoveredWindowRect.insetBy(dx: 1, dy: 1))
+                border.lineWidth = 2.0
+                border.stroke()
+            } else {
+                bounds.fill()
+            }
+            drawInitialHint()
+            return
+        }
+
+        let maskPath = NSBezierPath(rect: bounds)
+        maskPath.append(NSBezierPath(rect: selectionRect))
+        maskPath.windingRule = .evenOdd
+        maskPath.fill()
+
+        // 3. 在选框内绘制标注（裁切在选框内部）
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: selectionRect).addClip()
+        for item in annotations {
+            drawAnnotation(item, in: selectionRect, scale: 1.0, originOffset: .zero)
+        }
+        if let draft = draftAnnotation {
+            // 拖动马赛克期间只画超轻量预览框/轨迹，松手后再执行像素块采样，确保 120Hz 零丢帧
+            switch draft {
+            case .mosaicRect(let r):
+                if r.width >= 1 && r.height >= 1 {
+                    NSColor(calibratedWhite: 0.12, alpha: 0.36).setFill()
+                    NSBezierPath(rect: r).fill()
+                    NSColor.white.withAlphaComponent(0.88).setStroke()
+                    let previewBorder = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
+                    previewBorder.lineWidth = 1.4
+                    previewBorder.setLineDash([5, 3], count: 2, phase: 0)
+                    previewBorder.stroke()
+                }
+            case .mosaic(let pts, let brushW):
+                if !pts.isEmpty {
+                    let path = NSBezierPath()
+                    path.lineWidth = max(brushW, 24)
+                    path.lineCapStyle = .round
+                    path.lineJoinStyle = .round
+                    path.move(to: pts[0])
+                    for p in pts.dropFirst() { path.line(to: p) }
+                    if pts.count == 1 { path.line(to: NSPoint(x: pts[0].x + 0.5, y: pts[0].y)) }
+                    NSColor(calibratedWhite: 0.15, alpha: 0.42).setStroke()
+                    path.stroke()
+                }
+            default:
+                drawAnnotation(draft, in: selectionRect, scale: 1.0, originOffset: .zero)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        // 4. 绘制选框边框（普通模式翠绿 / 原位翻译模式炽金）+ 8 个拖拽手柄点
+        let borderAccent = (startMode == .instantTranslate)
+            ? NSColor(calibratedRed: 0.96, green: 0.70, blue: 0.22, alpha: 1.0)
+            : accentGreen
+        borderAccent.setStroke()
+        let border = NSBezierPath(rect: selectionRect.insetBy(dx: 0.75, dy: 0.75))
+        border.lineWidth = 1.5
+        border.stroke()
+
+        for pt in handlePoints(for: selectionRect) {
+            let dotRect = NSRect(x: pt.x - 3.5, y: pt.y - 3.5, width: 7, height: 7)
+            let dot = NSBezierPath(ovalIn: dotRect)
+            NSColor.white.setFill()
+            dot.fill()
+            borderAccent.setStroke()
+            dot.lineWidth = 1.2
+            dot.stroke()
+        }
+
+        // 5. 选框左上角像素尺寸胶囊
+        drawSizePill()
+    }
+
+    func drawInitialHint() {
+        let hint: String
+        if startMode == .instantTranslate {
+            hint = L(
+                "✦ 拖选需要翻译的区域 · 松手即原位覆译 · Esc 或右键取消",
+                "✦ Drag to select text area · Release for instant in-place translation · Esc to cancel"
+            )
+        } else {
+            hint = L(
+                "拖动框选区域 · 单击选中当前窗口 · 框选后按 T 原位覆译 · Esc 取消",
+                "Drag to select · Click window · Press T to translate in-place · Esc to cancel"
+            )
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let str = NSAttributedString(string: hint, attributes: attrs)
+        let sz = str.size()
+        let pillW = sz.width + 28
+        let pillH = sz.height + 14
+        let rect = NSRect(
+            x: round(bounds.midX - pillW / 2),
+            y: round(bounds.maxY - pillH - 42),
+            width: pillW,
+            height: pillH
+        )
+        NSColor(calibratedWhite: 0.08, alpha: 0.78).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: pillH / 2, yRadius: pillH / 2).fill()
+        NSColor.white.withAlphaComponent(0.22).setStroke()
+        let stroke = NSBezierPath(roundedRect: rect, xRadius: pillH / 2, yRadius: pillH / 2)
+        stroke.lineWidth = 0.8
+        stroke.stroke()
+        str.draw(at: NSPoint(x: rect.minX + 14, y: rect.minY + 7))
+    }
+
+    func drawSizePill() {
+        let scale = window?.backingScaleFactor ?? 2.0
+        let pxW = Int(round(selectionRect.width * scale))
+        let pxH = Int(round(selectionRect.height * scale))
+        let label = "\(pxW) × \(pxH)"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let str = NSAttributedString(string: label, attributes: attrs)
+        let sz = str.size()
+        let pw = sz.width + 14
+        let ph = sz.height + 6
+        var y = selectionRect.maxY + 6
+        if y + ph + 6 > bounds.height {
+            y = selectionRect.maxY - ph - 6
+        }
+        let rect = NSRect(x: selectionRect.minX, y: y, width: pw, height: ph)
+        NSColor.black.withAlphaComponent(0.72).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+        str.draw(at: NSPoint(x: rect.minX + 7, y: rect.minY + 3))
+    }
+
+    func drawAnnotation(_ item: CaptureAnnotation, in clipRect: NSRect, scale: CGFloat, originOffset: NSPoint) {
+        switch item {
+        case .rect(let r, let color):
+            let tr = NSRect(
+                x: (r.minX - originOffset.x) * scale,
+                y: (r.minY - originOffset.y) * scale,
+                width: r.width * scale,
+                height: r.height * scale
+            )
+            color.setStroke()
+            let path = NSBezierPath(roundedRect: tr, xRadius: 2 * scale, yRadius: 2 * scale)
+            path.lineWidth = 2.6 * scale
+            path.stroke()
+
+        case .ellipse(let r, let color):
+            let tr = NSRect(
+                x: (r.minX - originOffset.x) * scale,
+                y: (r.minY - originOffset.y) * scale,
+                width: r.width * scale,
+                height: r.height * scale
+            )
+            color.setStroke()
+            let path = NSBezierPath(ovalIn: tr)
+            path.lineWidth = 2.6 * scale
+            path.stroke()
+
+        case .arrow(let p1, let p2, let color):
+            let s = NSPoint(x: (p1.x - originOffset.x) * scale, y: (p1.y - originOffset.y) * scale)
+            let e = NSPoint(x: (p2.x - originOffset.x) * scale, y: (p2.y - originOffset.y) * scale)
+            let dx = e.x - s.x
+            let dy = e.y - s.y
+            let len = hypot(dx, dy)
+            guard len > 2 else { return }
+            let angle = atan2(dy, dx)
+            let headLen: CGFloat = 14 * scale
+            let headAngle: CGFloat = .pi / 6.5
+
+            color.setStroke()
+            let shaft = NSBezierPath()
+            shaft.lineWidth = 3.0 * scale
+            shaft.lineCapStyle = .round
+            shaft.move(to: s)
+            shaft.line(to: NSPoint(x: e.x - cos(angle) * headLen * 0.65, y: e.y - sin(angle) * headLen * 0.65))
+            shaft.stroke()
+
+            let head = NSBezierPath()
+            head.move(to: e)
+            head.line(to: NSPoint(x: e.x - headLen * cos(angle - headAngle), y: e.y - headLen * sin(angle - headAngle)))
+            head.line(to: NSPoint(x: e.x - headLen * cos(angle + headAngle), y: e.y - headLen * sin(angle + headAngle)))
+            head.close()
+            color.setFill()
+            head.fill()
+
+        case .mosaicRect(let rect):
+            let target = rect.intersection(clipRect)
+            guard !target.isNull, target.width >= 1, target.height >= 1 else { return }
+            let cell: CGFloat = 13
+            let minCol = Int(floor(target.minX / cell))
+            let maxCol = Int(floor((target.maxX - 0.01) / cell))
+            let minRow = Int(floor(target.minY / cell))
+            let maxRow = Int(floor((target.maxY - 0.01) / cell))
+            guard minCol <= maxCol, minRow <= maxRow else { return }
+            for col in minCol...maxCol {
+                for row in minRow...maxRow {
+                    let worldRect = NSRect(x: CGFloat(col) * cell, y: CGFloat(row) * cell, width: cell, height: cell)
+                    let clampedCell = worldRect.intersection(target)
+                    guard !clampedCell.isNull, clampedCell.width > 0.1, clampedCell.height > 0.1 else { continue }
+                    let color = sampleBlockAverageColor(in: worldRect)
+                    color.setFill()
+                    let drawR = NSRect(
+                        x: (clampedCell.minX - originOffset.x) * scale,
+                        y: (clampedCell.minY - originOffset.y) * scale,
+                        width: clampedCell.width * scale + 0.6,
+                        height: clampedCell.height * scale + 0.6
+                    )
+                    drawR.fill()
+                }
+            }
+
+        case .mosaic(let points, let brushW):
+            // 连续插值网格马赛克：相邻点间按 3pt 补全，13pt 粗粒格子彻底遮蔽敏感信息
+            let cell: CGFloat = 13
+            var visited = Set<Int>()
+            let radius = max(brushW / 2, 13)
+            var densePoints: [NSPoint] = []
+            densePoints.reserveCapacity(points.count * 2)
+            for (idx, pt) in points.enumerated() {
+                if idx > 0 {
+                    let prev = points[idx - 1]
+                    let dist = hypot(pt.x - prev.x, pt.y - prev.y)
+                    if dist > 3.5 {
+                        let steps = Int(ceil(dist / 3.0))
+                        for s in 1..<steps {
+                            let t = CGFloat(s) / CGFloat(steps)
+                            densePoints.append(NSPoint(x: prev.x + (pt.x - prev.x) * t, y: prev.y + (pt.y - prev.y) * t))
+                        }
+                    }
+                }
+                densePoints.append(pt)
+            }
+            for pt in densePoints {
+                let minCol = Int(floor((pt.x - radius) / cell))
+                let maxCol = Int(floor((pt.x + radius) / cell))
+                let minRow = Int(floor((pt.y - radius) / cell))
+                let maxRow = Int(floor((pt.y + radius) / cell))
+                for col in minCol...maxCol {
+                    for row in minRow...maxRow {
+                        let key = col &* 100003 ^ row
+                        if visited.contains(key) { continue }
+                        visited.insert(key)
+                        let worldRect = NSRect(x: CGFloat(col) * cell, y: CGFloat(row) * cell, width: cell, height: cell)
+                        guard worldRect.intersects(clipRect) else { continue }
+                        let color = sampleBlockAverageColor(in: worldRect)
+                        color.setFill()
+                        let drawR = NSRect(
+                            x: (worldRect.minX - originOffset.x) * scale,
+                            y: (worldRect.minY - originOffset.y) * scale,
+                            width: cell * scale + 0.6,
+                            height: cell * scale + 0.6
+                        )
+                        drawR.fill()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 区域平均取色（9 采样点均值），比单点采样更均匀真实，杜绝白底黑字因采到白隙而漏字
+    func sampleBlockAverageColor(in worldRect: NSRect) -> NSColor {
+        guard let cg = screenshotCG, bounds.width > 0, bounds.height > 0 else {
+            return NSColor(calibratedWhite: 0.45, alpha: 1.0)
+        }
+        let x0 = Int(floor((worldRect.minX / bounds.width) * CGFloat(cg.width)))
+        let x1 = Int(ceil((worldRect.maxX / bounds.width) * CGFloat(cg.width)))
+        let y0 = Int(floor(((bounds.height - worldRect.maxY) / bounds.height) * CGFloat(cg.height)))
+        let y1 = Int(ceil(((bounds.height - worldRect.minY) / bounds.height) * CGFloat(cg.height)))
+
+        let cx0 = min(max(x0, 0), cg.width - 1)
+        let cy0 = min(max(y0, 0), cg.height - 1)
+        let cw = max(min(x1, cg.width) - cx0, 1)
+        let ch = max(min(y1, cg.height) - cy0, 1)
+
+        guard let cropped = cg.cropping(to: CGRect(x: cx0, y: cy0, width: cw, height: ch)) else {
+            return sampleColor(at: NSPoint(x: worldRect.midX, y: worldRect.midY))
+        }
+        // 将该网格块缩小为 1x1 像素自动求全块均值，一次 CoreGraphics 渲染极快且 100% 精准
+        var pixel: [UInt8] = [128, 128, 128, 255]
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ok = pixel.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: 1,
+                    height: 1,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 4,
+                    space: cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  ) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard ok else { return NSColor(calibratedWhite: 0.45, alpha: 1.0) }
+        return NSColor(
+            calibratedRed: CGFloat(pixel[0]) / 255.0,
+            green: CGFloat(pixel[1]) / 255.0,
+            blue: CGFloat(pixel[2]) / 255.0,
+            alpha: 1.0
+        )
+    }
+
+    func sampleColor(at viewPoint: NSPoint) -> NSColor {
+        guard let cg = screenshotCG, bounds.width > 0, bounds.height > 0 else {
+            return NSColor(calibratedWhite: 0.45, alpha: 0.96)
+        }
+        let pxX = min(max(Int(round((viewPoint.x / bounds.width) * CGFloat(cg.width))), 0), cg.width - 1)
+        let pxY = min(max(Int(round(((bounds.height - viewPoint.y) / bounds.height) * CGFloat(cg.height))), 0), cg.height - 1)
+        guard let cropped = cg.cropping(to: CGRect(x: pxX, y: pxY, width: 1, height: 1)) else {
+            return NSColor(calibratedWhite: 0.45, alpha: 0.96)
+        }
+        let rep = NSBitmapImageRep(cgImage: cropped)
+        return rep.colorAt(x: 0, y: 0) ?? NSColor(calibratedWhite: 0.45, alpha: 0.96)
+    }
+
+    // MARK: - Export Cropped Retina Image with Annotations
+
+    func finish(with action: CaptureFinishAction) {
+        guard selectionRect.width >= 4, selectionRect.height >= 4 else { return }
+        guard let rendered = renderCroppedSelectionImage() else {
+            onCancel()
+            return
+        }
+        let globalRect = NSRect(
+            x: screenFrame.minX + selectionRect.minX,
+            y: screenFrame.minY + selectionRect.minY,
+            width: selectionRect.width,
+            height: selectionRect.height
+        )
+        onAction(action, rendered, globalRect)
+    }
+
+    func renderCroppedSelectionImage() -> NSImage? {
+        guard let cg = screenshotCG, bounds.width > 0, bounds.height > 0 else { return nil }
+        let scaleX = CGFloat(cg.width) / bounds.width
+        let scaleY = CGFloat(cg.height) / bounds.height
+
+        let cropPxX = max(0, Int(round(selectionRect.minX * scaleX)))
+        let cropPxY = max(0, Int(round((bounds.height - selectionRect.maxY) * scaleY)))
+        let cropPxW = min(cg.width - cropPxX, max(1, Int(round(selectionRect.width * scaleX))))
+        let cropPxH = min(cg.height - cropPxY, max(1, Int(round(selectionRect.height * scaleY))))
+
+        guard let croppedCG = cg.cropping(to: CGRect(x: cropPxX, y: cropPxY, width: cropPxW, height: cropPxH)) else {
+            return nil
+        }
+
+        if annotations.isEmpty {
+            let img = NSImage(cgImage: croppedCG, size: selectionRect.size)
+            return img
+        }
+
+        // 在原始 Retina 像素分辨率上合成所有标注，画质无损锐利
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: cropPxW,
+            pixelsHigh: cropPxH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return NSImage(cgImage: croppedCG, size: selectionRect.size)
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = ctx
+            ctx.cgContext.draw(croppedCG, in: CGRect(x: 0, y: 0, width: cropPxW, height: cropPxH))
+            for item in annotations {
+                drawAnnotation(item, in: selectionRect, scale: scaleX, originOffset: selectionRect.origin)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let finalImage = NSImage(size: selectionRect.size)
+        finalImage.addRepresentation(rep)
+        return finalImage
+    }
+
+    // MARK: - Geometry Helpers
+
+    func handlePoints(for r: NSRect) -> [NSPoint] {
+        [
+            NSPoint(x: r.minX, y: r.maxY), // 0: TL
+            NSPoint(x: r.midX, y: r.maxY), // 1: TM
+            NSPoint(x: r.maxX, y: r.maxY), // 2: TR
+            NSPoint(x: r.maxX, y: r.midY), // 3: MR
+            NSPoint(x: r.maxX, y: r.minY), // 4: BR
+            NSPoint(x: r.midX, y: r.minY), // 5: BM
+            NSPoint(x: r.minX, y: r.minY), // 6: BL
+            NSPoint(x: r.minX, y: r.midY)  // 7: ML
+        ]
+    }
+
+    func hitTestHandle(at pt: NSPoint) -> Int? {
+        for (idx, h) in handlePoints(for: selectionRect).enumerated() {
+            if hypot(pt.x - h.x, pt.y - h.y) <= 9 {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    func resizedRect(from orig: NSRect, handle: Int, to pt: NSPoint) -> NSRect {
+        var minX = orig.minX, maxX = orig.maxX, minY = orig.minY, maxY = orig.maxY
+        switch handle {
+        case 0: minX = pt.x; maxY = pt.y
+        case 1: maxY = pt.y
+        case 2: maxX = pt.x; maxY = pt.y
+        case 3: maxX = pt.x
+        case 4: maxX = pt.x; minY = pt.y
+        case 5: minY = pt.y
+        case 6: minX = pt.x; minY = pt.y
+        case 7: minX = pt.x
+        default: break
+        }
+        return normalizedRect(from: NSPoint(x: minX, y: minY), to: NSPoint(x: maxX, y: maxY))
+    }
+
+    func normalizedRect(from a: NSPoint, to b: NSPoint) -> NSRect {
+        NSRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+    }
+
+    func clampToBounds(_ pt: NSPoint) -> NSPoint {
+        NSPoint(x: min(max(pt.x, 0), bounds.width), y: min(max(pt.y, 0), bounds.height))
+    }
+
+    func clampToRect(_ pt: NSPoint, inside r: NSRect) -> NSPoint {
+        NSPoint(x: min(max(pt.x, r.minX), r.maxX), y: min(max(pt.y, r.minY), r.maxY))
+    }
+}

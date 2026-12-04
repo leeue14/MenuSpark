@@ -1,0 +1,703 @@
+import Cocoa
+import CryptoKit
+import ImageIO
+
+/// 右键「查看大小与详情」原生毛玻璃浮窗：
+/// - 单文件：精确大小/字节数、创建与修改时间、图片像素分辨率（零全图解码）、一键异步流式计算 SHA-256 / MD5
+/// - 文件夹 / 多选：后台异步实时统计总大小与文件数 + Top 12 空间占用排行（带彩色占比条，一键访达高亮定位）
+final class FileInspectorWindowController: MSWindowController {
+    private struct ChildBreakdownItem {
+        let url: URL
+        let name: String
+        let isDirectory: Bool
+        let sizeBytes: Int64
+    }
+
+    private let targetURLs: [URL]
+    private let onCopy: (String) -> Void
+    private let onClose: () -> Void
+
+    private var cancelled = false
+    private let cancelLock = NSLock()
+
+    private let sizeHeroLabel = NSTextField(labelWithString: L("计算中…", "Calculating…"))
+    private let sizeDetailLabel = NSTextField(labelWithString: "")
+    private let progressSpinner = NSProgressIndicator()
+    private let bodyContainer = NSStackView()
+    private let sha256Field = NSTextField(labelWithString: L("点击右侧按钮计算", "Click to calculate"))
+    private let md5Field = NSTextField(labelWithString: L("点击右侧按钮计算", "Click to calculate"))
+    private var sha256Value: String?
+    private var md5Value: String?
+
+    init(
+        urls: [URL],
+        onCopy: @escaping (String) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.targetURLs = urls
+        self.onCopy = onCopy
+        self.onClose = onClose
+
+        let isSingleRegularFile = Self.isSingleFile(urls)
+        let initialHeight: CGFloat = isSingleRegularFile ? 360 : 490
+
+        let winTitle: String
+        if urls.count == 1, let first = urls.first {
+            winTitle = L("大小与详情 — \(first.lastPathComponent)", "Size & Details — \(first.lastPathComponent)")
+        } else {
+            winTitle = L("大小与详情（共 \(urls.count) 项）", "Size & Details (\(urls.count) items)")
+        }
+
+        super.init(
+            title: winTitle,
+            contentSize: NSSize(width: 600, height: initialHeight),
+            minSize: NSSize(width: 520, height: 240),
+            resizable: true,
+            autosaveKey: "FileInspectorWindow"
+        )
+        setupUI(isSingleFile: isSingleRegularFile)
+    }
+
+    func showAndInspect() {
+        presentAndFocus()
+        startInspection()
+    }
+
+    override func onWindowWillClose() {
+        cancelLock.lock()
+        cancelled = true
+        cancelLock.unlock()
+        onClose()
+    }
+
+    private func isCancelled() -> Bool {
+        cancelLock.lock()
+        let v = cancelled
+        cancelLock.unlock()
+        return v
+    }
+
+    private static func isSingleFile(_ urls: [URL]) -> Bool {
+        guard urls.count == 1, let only = urls.first else { return false }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: only.path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    private func setupUI(isSingleFile: Bool) {
+        let root = rootEffectView
+
+        let mainStack = NSStackView()
+        mainStack.orientation = .vertical
+        mainStack.alignment = .leading
+        mainStack.spacing = 14
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(mainStack)
+
+        NSLayoutConstraint.activate([
+            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -18)
+        ])
+
+        // 1. 顶部总览卡片
+        let heroCard = buildHeroCard()
+        mainStack.addArrangedSubview(heroCard)
+        heroCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+
+        // 2. 主体详情 / 空间排行区
+        bodyContainer.orientation = .vertical
+        bodyContainer.alignment = .leading
+        bodyContainer.spacing = 10
+        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
+        mainStack.addArrangedSubview(bodyContainer)
+        bodyContainer.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+
+        if isSingleFile, let fileURL = targetURLs.first {
+            buildSingleFileBody(for: fileURL)
+        } else {
+            buildBreakdownPlaceholder()
+        }
+    }
+
+    private func buildHeroCard() -> NSView {
+        let iconView = NSImageView()
+        if let first = targetURLs.first {
+            iconView.image = NSWorkspace.shared.icon(forFile: first.path)
+        }
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 44).isActive = true
+
+        let titleText: String
+        let pathText: String
+        if targetURLs.count == 1, let first = targetURLs.first {
+            titleText = first.lastPathComponent
+            pathText = first.path
+        } else {
+            titleText = L("已选 \(targetURLs.count) 个项目", "\(targetURLs.count) Items Selected")
+            pathText = targetURLs.first?.deletingLastPathComponent().path ?? ""
+        }
+
+        let nameLabel = NSTextField(labelWithString: titleText)
+        nameLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let pathLabel = NSTextField(labelWithString: pathText)
+        pathLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        pathLabel.textColor = .secondaryLabelColor
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathLabel.toolTip = pathText
+
+        let copyPathBtn = MSNativeButton.make(title: L("复制路径", "Copy Path"), target: self, action: #selector(handleCopyPath), controlSize: .mini)
+        let revealBtn = MSNativeButton.make(title: L("访达显示", "Reveal"), target: self, action: #selector(handleRevealRoot), controlSize: .mini)
+
+        let pathRow = NSStackView(views: [pathLabel, copyPathBtn, revealBtn])
+        pathRow.orientation = .horizontal
+        pathRow.alignment = .centerY
+        pathRow.spacing = 6
+
+        let leftCol = NSStackView(views: [nameLabel, pathRow])
+        leftCol.orientation = .vertical
+        leftCol.alignment = .leading
+        leftCol.spacing = 4
+        leftCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        // 右侧大号总大小
+        sizeHeroLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 22, weight: .bold)
+        sizeHeroLabel.textColor = .systemBlue
+        sizeHeroLabel.alignment = .right
+
+        sizeDetailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        sizeDetailLabel.textColor = .secondaryLabelColor
+        sizeDetailLabel.alignment = .right
+
+        progressSpinner.style = .spinning
+        progressSpinner.controlSize = .small
+        progressSpinner.isDisplayedWhenStopped = false
+        progressSpinner.startAnimation(nil)
+
+        let sizeTopRow = NSStackView(views: [progressSpinner, sizeHeroLabel])
+        sizeTopRow.orientation = .horizontal
+        sizeTopRow.alignment = .centerY
+        sizeTopRow.spacing = 6
+
+        let rightCol = NSStackView(views: [sizeTopRow, sizeDetailLabel])
+        rightCol.orientation = .vertical
+        rightCol.alignment = .trailing
+        rightCol.spacing = 2
+        rightCol.setContentHuggingPriority(.required, for: .horizontal)
+
+        let row = NSStackView(views: [iconView, leftCol, NSView(), rightCol])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        return makeCard(row)
+    }
+
+    private func buildSingleFileBody(for url: URL) {
+        let infoStack = NSStackView()
+        infoStack.orientation = .vertical
+        infoStack.alignment = .leading
+        infoStack.spacing = 8
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        let createdStr = (attrs?[.creationDate] as? Date).map { df.string(from: $0) } ?? "—"
+        let modifiedStr = (attrs?[.modificationDate] as? Date).map { df.string(from: $0) } ?? "—"
+        let extStr = url.pathExtension.isEmpty ? L("无扩展名", "No Extension") : ".\(url.pathExtension.lowercased())"
+
+        infoStack.addArrangedSubview(makeMetaRow(label: L("文件类型", "Kind"), value: extStr))
+        infoStack.addArrangedSubview(makeMetaRow(label: L("创建时间", "Created"), value: createdStr))
+        infoStack.addArrangedSubview(makeMetaRow(label: L("修改时间", "Modified"), value: modifiedStr))
+
+        if let dims = Self.readImagePixelDimensions(for: url) {
+            infoStack.addArrangedSubview(makeMetaRow(label: L("图片尺寸", "Dimensions"), value: "\(dims.width) × \(dims.height) px"))
+        }
+
+        let metaCard = makeCard(infoStack)
+        bodyContainer.addArrangedSubview(metaCard)
+        metaCard.widthAnchor.constraint(equalTo: bodyContainer.widthAnchor).isActive = true
+
+        // 哈希校验卡片
+        let hashStack = NSStackView()
+        hashStack.orientation = .vertical
+        hashStack.alignment = .leading
+        hashStack.spacing = 10
+
+        let hashTitle = NSTextField(labelWithString: L("完整性校验（本地流式计算）", "Checksums (Local Streaming)"))
+        hashTitle.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        hashStack.addArrangedSubview(hashTitle)
+
+        sha256Field.stringValue = L("点击右侧按钮计算", "Click to calculate")
+        sha256Field.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        sha256Field.textColor = .secondaryLabelColor
+        sha256Field.lineBreakMode = .byTruncatingMiddle
+        sha256Field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sha256Field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        sha256Field.isSelectable = true
+
+        let shaCalcBtn = NSButton(title: L("计算 / 复制 SHA-256", "Compute / Copy"), target: self, action: #selector(handleSHA256))
+        shaCalcBtn.bezelStyle = .rounded
+        shaCalcBtn.controlSize = .small
+
+        let shaRow = makeMetaControlRow(label: "SHA-256", valueLabel: sha256Field, button: shaCalcBtn)
+        hashStack.addArrangedSubview(shaRow)
+        shaRow.widthAnchor.constraint(equalTo: hashStack.widthAnchor).isActive = true
+
+        md5Field.stringValue = L("点击右侧按钮计算", "Click to calculate")
+        md5Field.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        md5Field.textColor = .secondaryLabelColor
+        md5Field.lineBreakMode = .byTruncatingMiddle
+        md5Field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        md5Field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        md5Field.isSelectable = true
+
+        let md5CalcBtn = NSButton(title: L("计算 / 复制 MD5", "Compute / Copy"), target: self, action: #selector(handleMD5))
+        md5CalcBtn.bezelStyle = .rounded
+        md5CalcBtn.controlSize = .small
+
+        let md5Row = makeMetaControlRow(label: "MD5", valueLabel: md5Field, button: md5CalcBtn)
+        hashStack.addArrangedSubview(md5Row)
+        md5Row.widthAnchor.constraint(equalTo: hashStack.widthAnchor).isActive = true
+
+        let hashCard = makeCard(hashStack)
+        bodyContainer.addArrangedSubview(hashCard)
+        hashCard.widthAnchor.constraint(equalTo: bodyContainer.widthAnchor).isActive = true
+    }
+
+    private func buildBreakdownPlaceholder() {
+        let lbl = NSTextField(labelWithString: L("正在后台扫描空间占用排行…", "Scanning folder space usage…"))
+        lbl.font = NSFont.systemFont(ofSize: 12.5)
+        lbl.textColor = .secondaryLabelColor
+        bodyContainer.addArrangedSubview(lbl)
+    }
+
+    private func renderBreakdown(items: [ChildBreakdownItem], totalBytes: Int64) {
+        bodyContainer.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        let header = NSTextField(labelWithString: L(
+            "空间占用 Top \(min(items.count, 12))（点击定位按钮在访达高亮）",
+            "Top \(min(items.count, 12)) by Space Usage (click Locate to reveal in Finder)"
+        ))
+        header.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        bodyContainer.addArrangedSubview(header)
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = true
+        scroll.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.45)
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 10
+        scroll.layer?.borderWidth = 0.75
+        scroll.layer?.borderColor = NSColor.separatorColor.cgColor
+
+        let doc = InspectorFlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+
+        let list = NSStackView()
+        list.orientation = .vertical
+        list.alignment = .leading
+        list.spacing = 8
+        list.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        list.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(list)
+        scroll.documentView = doc
+
+        let topItems = Array(items.prefix(12))
+        let denom = max(Double(totalBytes), 1.0)
+        let barColors: [NSColor] = [.systemBlue, .systemPurple, .systemTeal, .systemOrange, .systemIndigo, .systemGreen]
+
+        if topItems.isEmpty {
+            let empty = NSTextField(labelWithString: L("该目录为空或无子项。", "This folder is empty."))
+            empty.font = NSFont.systemFont(ofSize: 12.5)
+            empty.textColor = .secondaryLabelColor
+            list.addArrangedSubview(empty)
+        } else {
+            for (idx, item) in topItems.enumerated() {
+                let ratio = min(max(Double(item.sizeBytes) / denom, 0.0), 1.0)
+                let row = buildBreakdownRow(
+                    item: item,
+                    ratio: ratio,
+                    barColor: barColors[idx % barColors.count]
+                )
+                list.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: list.widthAnchor, constant: -24).isActive = true
+            }
+        }
+
+        bodyContainer.addArrangedSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalTo: bodyContainer.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 260),
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            list.topAnchor.constraint(equalTo: doc.topAnchor),
+            list.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            list.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+            list.bottomAnchor.constraint(equalTo: doc.bottomAnchor)
+        ])
+    }
+
+    private func buildBreakdownRow(item: ChildBreakdownItem, ratio: Double, barColor: NSColor) -> NSView {
+        let icon = NSImageView()
+        icon.image = NSWorkspace.shared.icon(forFile: item.url.path)
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
+
+        let nameLabel = NSTextField(labelWithString: item.isDirectory ? "\(item.name)/" : item.name)
+        nameLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        nameLabel.toolTip = item.url.path
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.widthAnchor.constraint(equalToConstant: 170).isActive = true
+
+        // 占比条容器
+        let trackWidth: CGFloat = 140
+        let track = NSView()
+        track.wantsLayer = true
+        track.layer?.cornerRadius = 3.5
+        track.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+        track.translatesAutoresizingMaskIntoConstraints = false
+        track.widthAnchor.constraint(equalToConstant: trackWidth).isActive = true
+        track.heightAnchor.constraint(equalToConstant: 7).isActive = true
+
+        let fill = NSView(frame: NSRect(x: 0, y: 0, width: max(3, trackWidth * CGFloat(ratio)), height: 7))
+        fill.wantsLayer = true
+        fill.layer?.cornerRadius = 3.5
+        fill.layer?.backgroundColor = barColor.withAlphaComponent(0.88).cgColor
+        track.addSubview(fill)
+
+        let pctStr = ratio < 0.001 && item.sizeBytes > 0 ? "<0.1%" : String(format: "%.1f%%", ratio * 100)
+        let pctLabel = NSTextField(labelWithString: pctStr)
+        pctLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        pctLabel.textColor = .secondaryLabelColor
+        pctLabel.alignment = .right
+        pctLabel.translatesAutoresizingMaskIntoConstraints = false
+        pctLabel.widthAnchor.constraint(equalToConstant: 46).isActive = true
+
+        let sizeLabel = NSTextField(labelWithString: Self.formatByteCount(item.sizeBytes))
+        sizeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+        sizeLabel.alignment = .right
+        sizeLabel.translatesAutoresizingMaskIntoConstraints = false
+        sizeLabel.widthAnchor.constraint(equalToConstant: 78).isActive = true
+
+        let locateBtn = NSButton(title: "定位", target: self, action: #selector(handleLocateItem(_:)))
+        locateBtn.bezelStyle = .rounded
+        locateBtn.controlSize = .mini
+        locateBtn.toolTip = item.url.path
+        locateBtn.identifier = NSUserInterfaceItemIdentifier(item.url.path)
+
+        let row = NSStackView(views: [icon, nameLabel, track, pctLabel, sizeLabel, locateBtn])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    // MARK: - Async Scanning
+
+    private func startInspection() {
+        let urls = targetURLs
+        let singleFile = Self.isSingleFile(urls)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+
+            if singleFile, let file = urls.first {
+                let bytes = Self.fileSizeBytes(of: file)
+                DispatchQueue.main.async {
+                    self.progressSpinner.stopAnimation(nil)
+                    self.sizeHeroLabel.stringValue = Self.formatByteCount(bytes)
+                    self.sizeDetailLabel.stringValue = "\(Self.formatExactBytes(bytes)) 字节"
+                }
+                return
+            }
+
+            // 文件夹或多选：收集一级子项并逐个计算大小，实时更新总体积
+            let fm = FileManager.default
+            var entriesToMeasure: [URL] = []
+            if urls.count == 1, let rootDir = urls.first {
+                let children = (try? fm.contentsOfDirectory(
+                    at: rootDir,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                    options: []
+                )) ?? []
+                entriesToMeasure = children
+            } else {
+                entriesToMeasure = urls
+            }
+
+            var totalBytes: Int64 = 0
+            var totalFiles = 0
+            var totalDirs = 0
+            var breakdown: [ChildBreakdownItem] = []
+            var lastUIUpdate = Date.distantPast
+
+            for entry in entriesToMeasure {
+                if self.isCancelled() { return }
+                let (bytes, files, dirs, isDir) = self.measureRecursively(url: entry)
+                totalBytes += bytes
+                totalFiles += files
+                totalDirs += dirs
+                breakdown.append(ChildBreakdownItem(
+                    url: entry,
+                    name: entry.lastPathComponent,
+                    isDirectory: isDir,
+                    sizeBytes: bytes
+                ))
+
+                if Date().timeIntervalSince(lastUIUpdate) > 0.12 {
+                    lastUIUpdate = Date()
+                    let snapBytes = totalBytes
+                    let snapFiles = totalFiles
+                    let snapDirs = totalDirs
+                    DispatchQueue.main.async {
+                        self.sizeHeroLabel.stringValue = Self.formatByteCount(snapBytes)
+                        self.sizeDetailLabel.stringValue = "扫描中… \(snapFiles) 文件 · \(snapDirs) 文件夹"
+                    }
+                }
+            }
+
+            breakdown.sort { $0.sizeBytes > $1.sizeBytes }
+            let finalBreakdown = breakdown
+            let finalBytes = totalBytes
+            let finalFiles = totalFiles
+            let finalDirs = totalDirs
+
+            DispatchQueue.main.async {
+                if self.isCancelled() { return }
+                self.progressSpinner.stopAnimation(nil)
+                self.sizeHeroLabel.stringValue = Self.formatByteCount(finalBytes)
+                self.sizeDetailLabel.stringValue = "\(Self.formatExactBytes(finalBytes)) 字节 · \(finalFiles) 文件 · \(finalDirs) 文件夹"
+                self.renderBreakdown(items: finalBreakdown, totalBytes: finalBytes)
+            }
+        }
+    }
+
+    private func measureRecursively(url: URL) -> (bytes: Int64, files: Int, dirs: Int, isDir: Bool) {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        guard let values = try? url.resourceValues(forKeys: keys) else {
+            return (0, 0, 0, false)
+        }
+        if values.isSymbolicLink == true {
+            return (Int64(values.fileSize ?? 0), 1, 0, false)
+        }
+        if values.isDirectory != true {
+            let size = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+            return (size, 1, 0, false)
+        }
+
+        var sum: Int64 = 0
+        var fileCount = 0
+        var dirCount = 1
+        if let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: [],
+            errorHandler: { _, _ in true }
+        ) {
+            for case let child as URL in enumerator {
+                if isCancelled() { break }
+                guard let rv = try? child.resourceValues(forKeys: keys) else { continue }
+                if rv.isSymbolicLink == true {
+                    fileCount += 1
+                    continue
+                }
+                if rv.isDirectory == true {
+                    dirCount += 1
+                } else {
+                    fileCount += 1
+                    sum += Int64(rv.totalFileAllocatedSize ?? rv.fileSize ?? 0)
+                }
+            }
+        }
+        return (sum, fileCount, dirCount, true)
+    }
+
+    // MARK: - Actions & Utilities
+
+    @objc private func handleCopyPath() {
+        let text = targetURLs.map(\.path).joined(separator: "\n")
+        onCopy(text)
+        ToastHUD.shared.show(message: "已复制路径", subtitle: targetURLs.first?.lastPathComponent, symbol: "doc.on.clipboard.fill", tint: .systemBlue)
+    }
+
+    @objc private func handleRevealRoot() {
+        NSWorkspace.shared.activateFileViewerSelecting(targetURLs)
+    }
+
+    @objc private func handleLocateItem(_ sender: NSButton) {
+        guard let path = sender.identifier?.rawValue else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc private func handleSHA256() {
+        if let cached = sha256Value {
+            onCopy(cached)
+            ToastHUD.shared.show(message: "已复制 SHA-256", subtitle: String(cached.prefix(24)) + "…", symbol: "checkmark.seal.fill", tint: .systemGreen)
+            return
+        }
+        guard let url = targetURLs.first else { return }
+        sha256Field.stringValue = "正在流式计算…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let digest = Self.computeSHA256(for: url)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let digest = digest {
+                    self.sha256Value = digest
+                    self.sha256Field.textColor = .labelColor
+                    self.sha256Field.stringValue = digest
+                    self.onCopy(digest)
+                    ToastHUD.shared.show(message: "已计算并复制 SHA-256", subtitle: String(digest.prefix(24)) + "…", symbol: "checkmark.seal.fill", tint: .systemGreen)
+                } else {
+                    self.sha256Field.stringValue = "无法读取该文件"
+                }
+            }
+        }
+    }
+
+    @objc private func handleMD5() {
+        if let cached = md5Value {
+            onCopy(cached)
+            ToastHUD.shared.show(message: "已复制 MD5", subtitle: cached, symbol: "checkmark.seal.fill", tint: .systemGreen)
+            return
+        }
+        guard let url = targetURLs.first else { return }
+        md5Field.stringValue = "正在流式计算…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let digest = Self.computeMD5(for: url)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let digest = digest {
+                    self.md5Value = digest
+                    self.md5Field.textColor = .labelColor
+                    self.md5Field.stringValue = digest
+                    self.onCopy(digest)
+                    ToastHUD.shared.show(message: "已计算并复制 MD5", subtitle: digest, symbol: "checkmark.seal.fill", tint: .systemGreen)
+                } else {
+                    self.md5Field.stringValue = "无法读取该文件"
+                }
+            }
+        }
+    }
+
+    static func fileSizeBytes(of url: URL) -> Int64 {
+        let rv = try? url.resourceValues(forKeys: [.fileSizeKey])
+        return Int64(rv?.fileSize ?? 0)
+    }
+
+    static func formatByteCount(_ bytes: Int64) -> String {
+        let fmt = ByteCountFormatter()
+        fmt.countStyle = .file
+        fmt.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
+        return fmt.string(fromByteCount: bytes)
+    }
+
+    static func formatExactBytes(_ bytes: Int64) -> String {
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        return nf.string(from: NSNumber(value: bytes)) ?? "\(bytes)"
+    }
+
+    static func readImagePixelDimensions(for url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else {
+            return nil
+        }
+        return (w, h)
+    }
+
+    static func computeSHA256(for url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = handle.readData(ofLength: 1024 * 1024)
+            guard !chunk.isEmpty else { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func computeMD5(for url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = Insecure.MD5()
+        while autoreleasepool(invoking: {
+            let chunk = handle.readData(ofLength: 1024 * 1024)
+            guard !chunk.isEmpty else { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Small UI Helpers
+
+    private func makeCard(_ inner: NSView) -> NSView {
+        let card = NSView()
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 11
+        card.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.55).cgColor
+        card.layer?.borderWidth = 0.7
+        card.layer?.borderColor = NSColor.separatorColor.cgColor
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        inner.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(inner)
+        NSLayoutConstraint.activate([
+            inner.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            inner.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            inner.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            inner.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12)
+        ])
+        return card
+    }
+
+    private func makeMetaRow(label: String, value: String) -> NSView {
+        let lbl = NSTextField(labelWithString: label)
+        lbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        lbl.textColor = .secondaryLabelColor
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.widthAnchor.constraint(equalToConstant: 74).isActive = true
+
+        let val = NSTextField(labelWithString: value)
+        val.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+        val.isSelectable = true
+
+        let row = NSStackView(views: [lbl, val])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private func makeMetaControlRow(label: String, valueLabel: NSTextField, button: NSButton) -> NSView {
+        let lbl = NSTextField(labelWithString: label)
+        lbl.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        lbl.textColor = .secondaryLabelColor
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.widthAnchor.constraint(equalToConstant: 62).isActive = true
+
+        let row = NSStackView(views: [lbl, valueLabel, button])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+}
+
+private final class InspectorFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
